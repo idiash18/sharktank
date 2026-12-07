@@ -6,6 +6,8 @@
 #include <WiFiClientSecure.h>
 #include <ArduinoJson.h>
 #include <ESP32Servo.h>
+#include <OneWire.h>
+#include <DallasTemperature.h>
 #include <sys/time.h>
 #include "message.h"
 #include "secrets.h"  // WIFI_SSID, WIFI_PASS, FB_API_KEY, FB_DB_URL, FB_EMAIL, FB_PASSWORD
@@ -248,20 +250,31 @@ int updateWatch(Watch &w, bool bad, uint8_t need) {
   return bad ? 1 : -1;
 }
 
-// Safe ranges: keep in step with METRICS in dashboard/src/lib/config.ts
-struct Range { const char *name; float lo, hi; const char *unit; int decimals; };
-const Range PH_RANGE   = {"pH",        6.5, 7.5,  "",     2};
-const Range TDS_RANGE  = {"TDS",       0,   400,  " ppm", 0};
-const Range TURB_RANGE = {"Turbidity", 0,   10,   " NTU", 1};
-const uint8_t QUALITY_CONFIRM = 3;   // readings in a row (5 s apart) before alerting
+// Safe ranges: keep lo/hi in step with METRICS in dashboard/src/lib/config.ts.
+// margin = hysteresis: once an alert is on, the value must come back inside the range
+// by this much before "back to normal" is sent, so a reading sitting on the limit
+// doesn't send a Discord message every minute. A lower limit of 0 means "no lower
+// limit", so no margin is applied on that side.
+struct Range { const char *name; float lo, hi, margin; const char *unit; int decimals; };
+const Range PH_RANGE   = {"pH",         6.5, 7.5, 0.15, "",     2};
+const Range TDS_RANGE  = {"TDS",        0,   400, 20,   " ppm", 0};
+const Range TURB_RANGE = {"Turbidity",  0,   10,  1,    " NTU", 1};
+const Range TEMP_RANGE = {"Water temp", 24,  28,  0.3,  " C",   1};
+const uint8_t QUALITY_CONFIRM = 3;   // readings in a row (5 s apart) before alerting / clearing
 
-Watch phWatch, tdsWatch, turbWatch;            // value out of range
-Watch phFault, tdsFault, turbFault;            // sensor flag set
+bool outOfRange(const Range &r, float v, bool alertOn) {
+  float m = alertOn ? r.margin : 0;
+  float lo = r.lo > 0 ? r.lo + m : r.lo;
+  return v < lo || v > r.hi - m;
+}
+
+Watch phWatch, tdsWatch, turbWatch, tempWatch; // value out of range
+Watch phFault, tdsFault, turbFault, tempFault; // sensor flag set
 Watch nodeOffline, foodLow, aquariumLow;
 
 void checkRange(const Range &r, Watch &w, bool ok, float v) {
   if (!ok) return;   // a dead sensor is reported by checkFault instead
-  int e = updateWatch(w, v < r.lo || v > r.hi, QUALITY_CONFIRM);
+  int e = updateWatch(w, outOfRange(r, v, w.active), QUALITY_CONFIRM);
   String val = String(v, r.decimals) + r.unit;
   String safe = String(r.lo, r.decimals) + " – " + String(r.hi, r.decimals) + r.unit;
   if (e > 0) raiseAlert("water_quality", "warn", String(r.name) + " is out of the safe range: " + val +
@@ -275,6 +288,61 @@ void checkFault(const char *name, Watch &w, bool ok) {
   int e = updateWatch(w, !ok, 2);
   if (e > 0) raiseAlert("sensor_fault", "warn", String(name) + " sensor is not responding (unplugged?)");
   if (e < 0) raiseAlert("sensor_fault", "info", String(name) + " sensor is working again");
+}
+
+// ---------- Water temperature (DS18B20 on the gateway) ----------
+// DATA (yellow) -> D4, with a 4.7k resistor from DATA to 3V3; red -> 3V3, black -> GND.
+// The sensor node has no temp probe, so its readings arrive with FLAG_TEMP_FAIL; the
+// gateway fills in this value before uploading them (see handleReading).
+const int PIN_WATER_TEMP = 4;
+const uint32_t TEMP_STALE_MS = 30000;   // a value older than this is not used
+OneWire oneWire(PIN_WATER_TEMP);
+DallasTemperature tempSensor(&oneWire);
+float    waterTempC = NAN;
+uint32_t waterTempAt = 0;
+bool     tempRequested = false;
+uint32_t tempRequestedAt = 0;
+
+void setupWaterTemp() {
+  pinMode(PIN_WATER_TEMP, INPUT_PULLUP);
+  tempSensor.begin();
+  tempSensor.setWaitForConversion(false);   // don't block the loop for ~750 ms per reading
+  int n = tempSensor.getDeviceCount();
+  Serial.printf(" WaterTemp: %d DS18B20 on D%d%s\n", n, PIN_WATER_TEMP,
+                n == 0 ? "  <-- not found: check DATA->D4, 4.7k to 3V3, red->3V3" : "");
+}
+
+// Call often: starts a conversion, and picks the result up ~800 ms later
+void pollWaterTemp() {
+  if (!tempRequested) {
+    tempSensor.requestTemperatures();
+    tempRequested = true;
+    tempRequestedAt = millis();
+    return;
+  }
+  if (millis() - tempRequestedAt < 800) return;
+  tempRequested = false;
+
+  float t = tempSensor.getTempCByIndex(0);
+  if (t == DEVICE_DISCONNECTED_C || t == 85.0) {   // -127 = no sensor, 85 = power-on value
+    static uint32_t lastErr = 0;
+    if (millis() - lastErr > 30000) {
+      lastErr = millis();
+      Serial.printf(" WaterTemp: read error (%.0f) - check D4 wiring / 4.7k pull-up\n", t);
+    }
+    return;
+  }
+  waterTempC = t;
+  waterTempAt = millis();
+}
+
+bool waterTempValid() { return waterTempAt != 0 && millis() - waterTempAt < TEMP_STALE_MS; }
+
+// Same DFRobot formula as the sensor node, so TDS can be re-compensated with the real temp
+float voltageToTDS(float voltage, float tempC) {
+  float compV = voltage / (1.0 + 0.02 * (tempC - 25.0));
+  float tds = (133.42 * compV * compV * compV - 255.86 * compV * compV + 857.39 * compV) * 0.5;
+  return tds < 0 ? 0 : tds;
 }
 
 // ---------- Ultrasonic level sensors (HC-SR04) ----------
@@ -713,6 +781,16 @@ void handleReading(NodeReading &r) {
     s->received++;
   }
 
+  // Water temp is measured here on the gateway, not on the node: put it into the reading,
+  // and redo the node's TDS (which assumed 25 C) with the real temperature.
+  if (waterTempValid()) {
+    r.waterTempC = waterTempC;
+    r.flags &= ~FLAG_TEMP_FAIL;
+    if (!(r.flags & FLAG_TDS_FAIL)) r.tdsPpm = voltageToTDS(r.tdsVolt, waterTempC);
+  } else {
+    r.flags |= FLAG_TEMP_FAIL;
+  }
+
   bool tempOk = !(r.flags & FLAG_TEMP_FAIL);
   bool phOk   = !(r.flags & FLAG_PH_FAIL);
   bool turbOk = !(r.flags & FLAG_TURB_FAIL);
@@ -756,7 +834,9 @@ void handleReading(NodeReading &r) {
   }
   upload(r.nodeId, doc);
 
-  // ---- Alerts (water temp is not fitted on this node, so it is not checked) ----
+  // ---- Alerts ----
+  checkFault("Water temp", tempFault, tempOk);
+  checkRange(TEMP_RANGE, tempWatch, tempOk, r.waterTempC);
   checkFault("pH", phFault, phOk);
   checkFault("Turbidity", turbFault, turbOk);
   checkFault("TDS", tdsFault, tdsOk);
@@ -776,6 +856,7 @@ void setup() {
   setupFeeder();
   setupSonar(foodSonar);
   setupSonar(waterSonar);
+  setupWaterTemp();
 
   connectWifi();
   configTime(7 * 3600, 0, "pool.ntp.org", "time.google.com");   // real time for command expiry
@@ -821,6 +902,8 @@ void setup() {
 
 // ---------- Loop ----------
 void loop() {
+  pollWaterTemp();
+
   NodeReading r;
   if (xQueueReceive(rxQueue, &r, pdMS_TO_TICKS(100)) == pdTRUE) {
     handleReading(r);
