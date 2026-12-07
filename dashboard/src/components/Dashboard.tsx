@@ -5,7 +5,10 @@ import { GoogleAuthProvider, signInWithPopup, signOut } from "firebase/auth";
 import { auth } from "@/lib/firebase";
 import {
   ALLOWED_EMAILS,
+  AQUARIUM_GOOD_PCT,
+  AQUARIUM_LOW_PCT,
   COMMAND_TTL_MS,
+  FOOD_GOOD_PCT,
   FOOD_LOW_PCT,
   GATEWAY_ID,
   METRIC_KEYS,
@@ -29,7 +32,6 @@ import {
   type NodeLatest,
   type QueuedCommand,
   type Schedule,
-  type Tanks,
   type WaterChange,
 } from "@/lib/data";
 import { evaluateMetric, staleEval, type MetricEval } from "@/lib/format";
@@ -130,7 +132,6 @@ function LiveDashboard({ email }: { email: string }) {
   const history = useHistory(NODE_ID);
   const forecasts = useValue<Partial<Record<MetricKey, Forecast>>>("forecast").data ?? {};
   const ai = useValue<AiStatus>("ai/status").data;
-  const tanks = useValue<Tanks>("tanks").data;
   const devices = useValue<Record<string, DeviceState>>("devices").data;
   const control = useValue<ControlState>("control").data;
   const schedule = useValue<Schedule>("settings/schedule").data;
@@ -165,9 +166,13 @@ function LiveDashboard({ email }: { email: string }) {
   const gatewayOnline = typeof gateway?.ts === "number" && now - gateway.ts < ONLINE_WINDOW_MS;
 
   const extra: WatchItem[] = [];
-  const aq = gateway?.water_pct;
-  if (aq !== undefined && aq < 75) extra.push({ level: aq < 60 ? "bad" : "watch", text: "the aquarium water level is low" });
-  if (tanks?.food !== undefined && tanks.food < FOOD_LOW_PCT) extra.push({ level: "watch", text: "the food container is low" });
+  // Same colours as the Tanks card: red below *_LOW_PCT, orange below *_GOOD_PCT
+  const aq = gateway?.water_level_pct;
+  if (aq !== undefined && aq < AQUARIUM_GOOD_PCT)
+    extra.push({ level: aq < AQUARIUM_LOW_PCT ? "bad" : "watch", text: "the aquarium water level is low" });
+  const food = gateway?.food_level_pct;
+  if (food !== undefined && food < FOOD_GOOD_PCT)
+    extra.push({ level: food < FOOD_LOW_PCT ? "bad" : "watch", text: "the food container is low" });
 
   const estopOn = !!control?.estop?.on;
 
@@ -201,7 +206,7 @@ function LiveDashboard({ email }: { email: string }) {
 
       <div className="grid gap-5 lg:grid-cols-[2fr_1fr]">
         <TrendsChart history={history.points} source={history.source} forecasts={forecasts} now={now} />
-        <TanksCard gateway={gateway} tanks={tanks} />
+        <TanksCard gateway={gateway} />
       </div>
 
       <div className="grid gap-5 md:grid-cols-2 xl:grid-cols-3">

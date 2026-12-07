@@ -33,35 +33,45 @@ export interface MetricDef {
   max: number; // right end of the gauge
   safeLo: number;
   safeHi: number;
-  stableBand: number; // a 24 h change smaller than this counts as "Stable"
+  stableBand: number; // a change smaller than this is shown as "Stable" (text only)
   goodWord: string;
+  // "Near limit" when inside the safe range but within NEAR_LIMIT_FRAC of the range
+  // width from a limit. The high edge always counts; the low edge only if this is true
+  // (a low TDS / turbidity is never a problem).
+  nearLowEdge: boolean;
 }
+
+export const NEAR_LIMIT_FRAC = 0.1;
 
 export const METRICS: Record<MetricKey, MetricDef> = {
   water_temp: {
     label: "Temperature", chartLabel: "Temp", unit: "°C", decimals: 1,
-    min: 20, max: 32, safeLo: 24, safeHi: 28, stableBand: 0.5, goodWord: "Good",
+    min: 20, max: 32, safeLo: 24, safeHi: 28, stableBand: 0.5, goodWord: "Good", nearLowEdge: true,
   },
   ph: {
     label: "pH", chartLabel: "pH", unit: "", decimals: 2,
-    min: 5.5, max: 8.5, safeLo: 6.5, safeHi: 7.5, stableBand: 0.2, goodWord: "Good",
+    min: 5.5, max: 8.5, safeLo: 6.5, safeHi: 7.5, stableBand: 0.2, goodWord: "Good", nearLowEdge: true,
   },
   tds: {
     label: "TDS", chartLabel: "TDS", unit: "ppm", decimals: 0,
-    min: 0, max: 600, safeLo: 0, safeHi: 400, stableBand: 10, goodWord: "Good",
+    min: 0, max: 600, safeLo: 0, safeHi: 400, stableBand: 10, goodWord: "Good", nearLowEdge: false,
   },
   turbidity: {
     label: "Turbidity", chartLabel: "Clarity", unit: "NTU", decimals: 1,
-    min: 0, max: 25, safeLo: 0, safeHi: 10, stableBand: 1, goodWord: "Clear",
+    min: 0, max: 25, safeLo: 0, safeHi: 10, stableBand: 1, goodWord: "Good", nearLowEdge: false,
   },
 };
 
 export const METRIC_KEYS = Object.keys(METRICS) as MetricKey[];
 
-// Aquarium / food levels: calibrated in the gateway firmware (AQUARIUM_EMPTY_MM,
-// AQUARIUM_FULL_MM, FOOD_EMPTY_MM, FOOD_FULL_MM in firmware/gateway-node/src/main.cpp).
-
+// Aquarium / food levels. Calibrated on the dashboard (Tanks card → Calibrate), saved in
+// settings/levels; the gateway turns its ultrasonic distances into %.
+// *_LOW_PCT must match AQUARIUM_LOW_PCT / FOOD_LOW_PCT in firmware/gateway-node/src/main.cpp
+// (below LOW = red + Discord alert). Below GOOD = orange.
+export const AQUARIUM_LOW_PCT = 60;
+export const AQUARIUM_GOOD_PCT = 80;
 export const FOOD_LOW_PCT = 20;
+export const FOOD_GOOD_PCT = 40;
 
 // Devices shown in the Devices card (only the ones wired to the gateway).
 // Switches write control/{id} = {on, by, ts}, which the gateway's pollControl() reads.

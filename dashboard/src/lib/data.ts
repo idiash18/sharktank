@@ -11,6 +11,7 @@ import {
   ref,
   serverTimestamp,
   set,
+  update,
   type Query,
 } from "firebase/database";
 import { auth, db } from "./firebase";
@@ -41,11 +42,12 @@ export interface GatewayLatest {
   humidity?: number;
   pressure?: number;
   lux?: number;
-  distance_mm?: number; // ultrasonic: sensor -> aquarium water surface
+  water_dist_mm?: number; // ultrasonic: sensor -> aquarium water surface (median of 3 pings)
   water_level_mm?: number; // aquarium water height above the empty level
-  water_pct?: number; // only once the gateway has a FULL distance
-  food_mm?: number; // ultrasonic: sensor -> food surface in the feeder container
-  food_level_mm?: number; // food height above the empty level (food % is in tanks/food)
+  water_level_pct?: number; // 0-100, only once settings/levels/aquarium is calibrated
+  food_dist_mm?: number; // ultrasonic: sensor -> food surface in the feeder container
+  food_level_mm?: number; // food height above the empty level
+  food_level_pct?: number; // 0-100, only once settings/levels/food is calibrated
   rssi?: number;
   uptime_s?: number;
 }
@@ -76,9 +78,13 @@ export interface DeviceState {
   ts?: number;
 }
 
-export interface Tanks {
-  food?: number; // percent full
+/** settings/levels: sensor distances (mm) at empty and full, set with "Calibrate". */
+export type LevelContainer = "aquarium" | "food";
+export interface LevelCal {
+  empty_mm?: number;
+  full_mm?: number;
 }
+export type LevelSettings = Partial<Record<LevelContainer, LevelCal>>;
 
 export interface Alert {
   title: string;
@@ -240,6 +246,12 @@ export async function setDevice(id: string, on: boolean) {
 export async function setFeedTimes(times: string[]) {
   const clean = [...new Set(times.filter((t) => /^([01]\d|2[0-3]):[0-5]\d$/.test(t)))].sort();
   await set(ref(db, "settings/schedule/feed_times"), clean.length ? clean : null);
+}
+
+/** Write calibration values (whole mm) to settings/levels/{container}; the gateway reads them within ~10 s. */
+export async function setLevelCal(container: LevelContainer, values: LevelCal) {
+  const clean = Object.fromEntries(Object.entries(values).map(([k, v]) => [k, Math.round(v as number)]));
+  await update(ref(db, `settings/levels/${container}`), clean);
 }
 
 export async function setAlertPref(type: string, enabled: boolean) {

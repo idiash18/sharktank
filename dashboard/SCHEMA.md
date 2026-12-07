@@ -8,12 +8,12 @@ on the dashboard.
 | Path | Who writes | Dashboard | Shape |
 |---|---|---|---|
 | `latest/node1` | gateway (exists) | R | `{node, seq, ts, ph, water_temp, turbidity, tds, *_ok, rx, lost}` – a missing sensor is omitted |
-| `latest/gateway` | gateway (exists) | R | `{ts, air_temp, humidity, pressure, lux, distance_mm, water_level_mm, water_pct?, food_mm, food_level_mm, rssi, uptime_s}` – `*_mm`: HC-SR04 distance to the surface; `*_level_mm`: height above the empty level; `water_pct` / `tanks/food` only once the gateway has a FULL distance |
+| `latest/gateway` | gateway (exists) | R | `{ts, rssi, uptime_s, water_dist_mm, water_level_mm, water_level_pct?, food_dist_mm, food_level_mm, food_level_pct?}` – `*_dist_mm`: HC-SR04 distance to the surface (median of 3 pings); `*_level_mm`: height above empty; `*_level_pct` (0–100) only once `settings/levels` has a valid full/empty |
 | `readings/{id}/{push}` | gateway (exists) | R (fallback) | same as `latest/{id}`; dashboard loads only the last 2000 |
 | `hourly/{id}/{YYYYMMDDHH}` | gateway (todo) | R | `{ts, ph, water_temp, tds, turbidity}` hourly averages – lets the chart show 7 days cheaply |
 | `forecast/{metric}` | AI (todo, M4) | R | `{updated, model, limit, reach_at, points: [{ts, v}, …]}` – `metric` is `tds`, `ph`, `water_temp` or `turbidity` |
 | `ai/status` | AI (todo, M4) | R | `{updated, anomaly: bool, summary?: string}` |
-| `tanks` | gateway (`food` exists, PATCHed) | R | `{food}` in % full |
+| `settings/levels` | dashboard (Tanks card → Calibrate) | R/W | `{aquarium: {empty_mm, full_mm}, food: {empty_mm, full_mm}}` – sensor distance at empty / full; gateway reads it every 10 s (missing = firmware defaults, no %) |
 | `devices/{id}` | gateway (`drain`, `refill`, `feeder` exist) | R | `{on: bool, note?: string, ts}` – ids: `filter, air, led, drain, refill, feeder` |
 | `water_change` | gateway (todo) | R | `{running, step: "drain"\|"refill", last_at, last_pct}` |
 | `feed_log/{push}` | gateway (exists) | R | `{ts, portions, by}` |

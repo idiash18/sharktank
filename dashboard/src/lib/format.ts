@@ -1,4 +1,4 @@
-import { METRICS, type MetricKey } from "./config";
+import { METRICS, NEAR_LIMIT_FRAC, type MetricKey } from "./config";
 import type { HistoryPoint } from "./data";
 
 const DAY = 24 * 60 * 60 * 1000;
@@ -108,17 +108,15 @@ export function evaluateMetric(
     ? "Stable"
     : `${ch!.delta > 0 ? "+" : "−"}${Math.abs(ch!.delta).toFixed(m.decimals)} in ${window}`;
 
-  if (value > m.safeHi) return { level: "bad", tag: "Too high", change, delta: ch?.delta ?? null };
-  if (value < m.safeLo) return { level: "bad", tag: "Too low", change, delta: ch?.delta ?? null };
-  if (!stable) {
-    // Moving towards a limit is worth watching; moving back to the middle is fine.
-    const mid = (m.safeLo + m.safeHi) / 2;
-    const towardsEdge = (ch!.delta > 0 && value > mid) || (ch!.delta < 0 && value < mid) || key === "tds" && ch!.delta > 0;
-    if (towardsEdge) {
-      return { level: "watch", tag: ch!.delta > 0 ? "Rising" : "Falling", change, delta: ch!.delta };
-    }
+  // The tag and colour come from the current value only; `change` above is just information.
+  const delta = ch?.delta ?? null;
+  if (value > m.safeHi) return { level: "bad", tag: "Too high", change, delta };
+  if (value < m.safeLo) return { level: "bad", tag: "Too low", change, delta };
+  const margin = (m.safeHi - m.safeLo) * NEAR_LIMIT_FRAC;
+  if (value > m.safeHi - margin || (m.nearLowEdge && value < m.safeLo + margin)) {
+    return { level: "watch", tag: "Near limit", change, delta };
   }
-  return { level: "good", tag: m.goodWord, change, delta: ch?.delta ?? null };
+  return { level: "good", tag: m.goodWord, change, delta };
 }
 
 export const LEVEL_STYLE: Record<Level, { pill: string; dot: string; text: string }> = {

@@ -505,17 +505,27 @@ long sonarReadMm(const Sonar &s) {
 }
 
 // Calibration: distance from the sensor down to the surface, in mm.
-//   *_EMPTY_MM : measured with the container / aquarium empty
-//   *_FULL_MM  : measured when full. 0 = not measured yet: the level is sent only
-//                as mm above empty, with no % and no "low" alert.
-// This is the only place these numbers live; the dashboard shows what the gateway sends.
-const long FOOD_EMPTY_MM     = 150;   // TODO: put the measured value here
+//   empty_mm : measured with the container / aquarium empty
+//   full_mm  : measured when full. 0 / missing = not calibrated: only the distance and
+//              the height above empty are sent, with no % and no "low" alert.
+// Set from the dashboard ("Calibrate") in settings/levels = {aquarium: {empty_mm, full_mm},
+// food: {empty_mm, full_mm}}. The constants below are only the defaults used when
+// settings/levels is missing.
+const long FOOD_EMPTY_MM     = 150;
 const long FOOD_FULL_MM      = 0;
 const int  FOOD_LOW_PCT      = 20;    // same as FOOD_LOW_PCT in dashboard/src/lib/config.ts
 
-const long AQUARIUM_EMPTY_MM = 300;   // TODO: put the measured value here
+const long AQUARIUM_EMPTY_MM = 300;
 const long AQUARIUM_FULL_MM  = 0;
-const int  AQUARIUM_LOW_PCT  = 60;
+const int  AQUARIUM_LOW_PCT  = 60;    // same as AQUARIUM_LOW_PCT in dashboard/src/lib/config.ts
+
+const uint32_t LEVELS_POLL_MS = 10000;   // cloudTask reads settings/levels at most this often
+
+struct LevelCal { long emptyMm; long fullMm; };
+// Written by cloudTask (pollLevels), read by sensorTask: copied under calMux
+LevelCal aquariumCal = {AQUARIUM_EMPTY_MM, AQUARIUM_FULL_MM};
+LevelCal foodCal     = {FOOD_EMPTY_MM, FOOD_FULL_MM};
+portMUX_TYPE calMux = portMUX_INITIALIZER_UNLOCKED;
 
 long foodMm  = -1;   // last readings, -1 = no echo (sensorTask only)
 long waterMm = -1;
@@ -523,15 +533,40 @@ long waterMm = -1;
 // Height of the contents above the empty level (mm)
 long levelAboveEmpty(long distMm, long emptyMm) { return max(0L, emptyMm - distMm); }
 
-// % full, or -1 when the full level has not been measured yet
-int levelPercent(long distMm, long emptyMm, long fullMm) {
-  if (fullMm <= 0 || fullMm >= emptyMm) return -1;
-  float p = (float)(emptyMm - distMm) / (emptyMm - fullMm) * 100;
+// % full (0-100), or -1 when not calibrated (no full level, or full >= empty)
+int levelPercent(long distMm, const LevelCal &c) {
+  if (c.emptyMm <= 0 || c.fullMm <= 0 || c.fullMm >= c.emptyMm) return -1;
+  float p = (float)(c.emptyMm - distMm) / (c.emptyMm - c.fullMm) * 100;
   return constrain((int)lroundf(p), 0, 100);
 }
 
-int foodPercent(long mm)  { return levelPercent(mm, FOOD_EMPTY_MM, FOOD_FULL_MM); }
-int waterPercent(long mm) { return levelPercent(mm, AQUARIUM_EMPTY_MM, AQUARIUM_FULL_MM); }
+void getCal(LevelCal &aq, LevelCal &food) {
+  taskENTER_CRITICAL(&calMux);
+  aq = aquariumCal;
+  food = foodCal;
+  taskEXIT_CRITICAL(&calMux);
+}
+
+// cloudTask: read settings/levels. On a failed read the last good values are kept;
+// a missing entry falls back to the defaults above.
+void pollLevels() {
+  if (!ensureToken()) return;
+  String body;
+  if (firebaseSend("GET", "settings/levels", "", &body) != 200) return;
+  JsonDocument doc;
+  if (deserializeJson(doc, body)) return;   // "null" -> empty doc -> defaults
+
+  LevelCal aq   = {doc["aquarium"]["empty_mm"] | AQUARIUM_EMPTY_MM, doc["aquarium"]["full_mm"] | AQUARIUM_FULL_MM};
+  LevelCal food = {doc["food"]["empty_mm"]     | FOOD_EMPTY_MM,     doc["food"]["full_mm"]     | FOOD_FULL_MM};
+  taskENTER_CRITICAL(&calMux);
+  bool changed = aq.emptyMm != aquariumCal.emptyMm || aq.fullMm != aquariumCal.fullMm ||
+                 food.emptyMm != foodCal.emptyMm || food.fullMm != foodCal.fullMm;
+  aquariumCal = aq;
+  foodCal = food;
+  taskEXIT_CRITICAL(&calMux);
+  if (changed) Serial.printf(" LEVEL    : calibration aquarium empty %ld full %ld, food empty %ld full %ld mm\n",
+                             aq.emptyMm, aq.fullMm, food.emptyMm, food.fullMm);
+}
 
 void readLevels() {
   foodMm  = sonarReadMm(foodSonar);   // median of 3 pings, 60 ms apart
@@ -539,56 +574,50 @@ void readLevels() {
   Serial.printf(" LEVEL    : food %ld mm%s  water %ld mm%s\n",
                 foodMm, foodMm < 0 ? " (no echo)" : "", waterMm, waterMm < 0 ? " (no echo)" : "");
 
+  LevelCal aqCal, foodC;
+  getCal(aqCal, foodC);
+
   // "Low" alerts need a %, so they only run once the full level is set.
   // 10 points of hysteresis so a level right at the limit doesn't flap.
-  if (foodMm > 0 && foodPercent(foodMm) >= 0) {
-    int pct = foodPercent(foodMm);
-    int e = updateWatch(foodLow, pct < (foodLow.active ? FOOD_LOW_PCT + 10 : FOOD_LOW_PCT), 2);
-    if (e > 0) raiseAlert("food_low", "warn", "Food container is low (" + String(pct) + "%)", {{"Food left", levelBar(pct)}});
-    if (e < 0) raiseAlert("food_low", "info", "Food container refilled (" + String(pct) + "%)", {{"Food left", levelBar(pct)}});
+  int foodPct = foodMm > 0 ? levelPercent(foodMm, foodC) : -1;
+  if (foodPct >= 0) {
+    int e = updateWatch(foodLow, foodPct < (foodLow.active ? FOOD_LOW_PCT + 10 : FOOD_LOW_PCT), 2);
+    if (e > 0) raiseAlert("food_low", "warn", "Food container is low (" + String(foodPct) + "%)", {{"Food left", levelBar(foodPct)}});
+    if (e < 0) raiseAlert("food_low", "info", "Food container refilled (" + String(foodPct) + "%)", {{"Food left", levelBar(foodPct)}});
   }
-  if (waterMm > 0 && waterPercent(waterMm) >= 0) {
-    int pct = waterPercent(waterMm);
-    int e = updateWatch(aquariumLow, pct < (aquariumLow.active ? AQUARIUM_LOW_PCT + 10 : AQUARIUM_LOW_PCT), 2);
-    if (e > 0) raiseAlert("tanks", "crit", "Aquarium water level is low (" + String(pct) + "%) - check for leaks",
-                          {{"Water level", levelBar(pct)}});
-    if (e < 0) raiseAlert("tanks", "info", "Aquarium water level is back to normal (" + String(pct) + "%)",
-                          {{"Water level", levelBar(pct)}});
+  int waterPct = waterMm > 0 ? levelPercent(waterMm, aqCal) : -1;
+  if (waterPct >= 0) {
+    int e = updateWatch(aquariumLow, waterPct < (aquariumLow.active ? AQUARIUM_LOW_PCT + 10 : AQUARIUM_LOW_PCT), 2);
+    if (e > 0) raiseAlert("tanks", "crit", "Aquarium water level is low (" + String(waterPct) + "%) - check for leaks",
+                          {{"Water level", levelBar(waterPct)}});
+    if (e < 0) raiseAlert("tanks", "info", "Aquarium water level is back to normal (" + String(waterPct) + "%)",
+                          {{"Water level", levelBar(waterPct)}});
   }
 }
 
 // Heartbeat: the dashboard shows "Gateway online" only while latest/gateway.ts is < 30 s old
 void uploadGatewayStatus() {
+  LevelCal aqCal, foodC;
+  getCal(aqCal, foodC);
+
   JsonDocument doc;
   doc["node"] = "gateway";
   doc["rssi"] = WiFi.RSSI();
   doc["uptime_s"] = millis() / 1000;
-  // Raw distances + height above empty; % only when the full level is set
+  // Raw distances (for calibrating), height above empty, and % only when calibrated
   if (waterMm > 0) {
-    doc["distance_mm"]    = waterMm;
-    doc["water_level_mm"] = levelAboveEmpty(waterMm, AQUARIUM_EMPTY_MM);
-    if (waterPercent(waterMm) >= 0) doc["water_pct"] = waterPercent(waterMm);
+    doc["water_dist_mm"]  = waterMm;
+    doc["water_level_mm"] = levelAboveEmpty(waterMm, aqCal.emptyMm);
+    int pct = levelPercent(waterMm, aqCal);
+    if (pct >= 0) doc["water_level_pct"] = pct;
   }
   if (foodMm > 0) {
-    doc["food_mm"]       = foodMm;
-    doc["food_level_mm"] = levelAboveEmpty(foodMm, FOOD_EMPTY_MM);
+    doc["food_dist_mm"]  = foodMm;
+    doc["food_level_mm"] = levelAboveEmpty(foodMm, foodC.emptyMm);
+    int pct = levelPercent(foodMm, foodC);
+    if (pct >= 0) doc["food_level_pct"] = pct;
   }
   cloudWrite("PUT", "latest/gateway", doc);
-
-  // tanks/food %: PATCH so tanks/fresh and tanks/waste are left alone.
-  // Without a full level, write null to remove an old % instead of leaving it stale.
-  if (foodMm > 0) {
-    CloudJob *j = new CloudJob();
-    j->kind = CloudJob::HTTP;
-    j->method = "PATCH";
-    j->path = "tanks";
-    JsonDocument t;
-    int pct = foodPercent(foodMm);
-    if (pct >= 0) t["food"] = pct;
-    else          t["food"] = nullptr;
-    serializeJson(t, j->body);
-    enqueueJob(j);
-  }
 }
 
 // ---------- Pumps (relays) + emergency stop - controlTask ----------
@@ -1080,7 +1109,7 @@ void sensorTask(void *) {
 // Priority 1. Runs queued jobs one at a time and polls control/, commands/ and the
 // feed schedule on time.
 void cloudTask(void *) {
-  uint32_t lastControl = 0, lastCommands = 0, lastSchedule = 0;
+  uint32_t lastControl = 0, lastCommands = 0, lastSchedule = 0, lastLevels = 0;
   for (;;) {
     CloudJob *j;
     // Wait at most 100 ms for a job, so the polls below still run on schedule
@@ -1107,6 +1136,10 @@ void cloudTask(void *) {
     if (millis() - lastSchedule >= FEED_SCHEDULE_POLL_MS) {
       lastSchedule = millis();
       checkFeedSchedule();
+    }
+    if (lastLevels == 0 || millis() - lastLevels >= LEVELS_POLL_MS) {
+      lastLevels = millis();
+      pollLevels();
     }
   }
 }
