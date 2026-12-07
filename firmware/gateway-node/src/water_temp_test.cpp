@@ -12,8 +12,7 @@
 #include <Arduino.h>
 #include <OneWire.h>
 #include <DallasTemperature.h>
-
-const int PIN_WATER_TEMP = 4;   // D4, same pin as main.cpp
+const int PIN_WATER_TEMP = 4;   // D4, same as main.cpp
 
 OneWire oneWire(PIN_WATER_TEMP);
 DallasTemperature sensors(&oneWire);

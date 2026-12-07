@@ -294,7 +294,7 @@ void checkFault(const char *name, Watch &w, bool ok) {
 // DATA (yellow) -> D4, with a 4.7k resistor from DATA to 3V3; red -> 3V3, black -> GND.
 // The sensor node has no temp probe, so its readings arrive with FLAG_TEMP_FAIL; the
 // gateway fills in this value before uploading them (see handleReading).
-const int PIN_WATER_TEMP = 4;
+const int PIN_WATER_TEMP = 4;           // D4
 const uint32_t TEMP_STALE_MS = 30000;   // a value older than this is not used
 OneWire oneWire(PIN_WATER_TEMP);
 DallasTemperature tempSensor(&oneWire);
@@ -346,15 +346,52 @@ float voltageToTDS(float voltage, float tempC) {
 }
 
 // ---------- Ultrasonic level sensors (HC-SR04) ----------
-// All four pins sit next to each other on one side of the DevKit V1
-// (D19, D18, [D5], TX2 = GPIO17, RX2 = GPIO16); D5 is skipped because it is a boot pin.
-// Food container : Trig D19,           Echo D18
-// Aquarium water : Trig TX2 (GPIO17),  Echo RX2 (GPIO16)
-// Modules run on 5 V (VIN), so each Echo goes through a divider:
-//   Echo --[10k]--+-- GPIO --[20k]-- GND   (5 V -> 3.3 V)
-struct Sonar { const char *name; int trig; int echo; };
-const Sonar foodSonar  = {"Food",  19, 18};
-const Sonar waterSonar = {"Water", 17, 16};
+// VCC -> VIN (5 V), GND -> GND. Each Echo goes through a divider (5 V -> 3.3 V):
+//   Echo --[10k]--+-- GPIO --[20k]-- GND
+// Test them on their own with: pio run -e ultrasonic_test -t upload -t monitor
+const int PIN_FOOD_TRIG  = 19;   // D19
+const int PIN_FOOD_ECHO  = 18;   // D18
+const int PIN_WATER_TRIG = 17;   // TX2
+const int PIN_WATER_ECHO = 16;   // RX2
+
+struct Sonar { int trig; int echo; };
+const Sonar foodSonar  = {PIN_FOOD_TRIG,  PIN_FOOD_ECHO};
+const Sonar waterSonar = {PIN_WATER_TRIG, PIN_WATER_ECHO};
+
+void sonarSetup(const Sonar &s) {
+  pinMode(s.trig, OUTPUT);
+  digitalWrite(s.trig, LOW);
+  pinMode(s.echo, INPUT);
+}
+
+// One ping: distance in mm, or -1 if no echo / closer than 2 cm
+long sonarPingMm(const Sonar &s) {
+  digitalWrite(s.trig, LOW);
+  delayMicroseconds(2);
+  digitalWrite(s.trig, HIGH);
+  delayMicroseconds(10);
+  digitalWrite(s.trig, LOW);
+  unsigned long us = pulseIn(s.echo, HIGH, 30000);   // 30 ms timeout (~5 m)
+  if (us == 0) return -1;
+  long mm = (long)(us * 0.343f / 2);                  // speed of sound 0.343 mm/us, there and back
+  return mm < 20 ? -1 : mm;
+}
+
+// Median of 3 pings, 60 ms apart, or -1 if none came back
+long sonarReadMm(const Sonar &s) {
+  long v[3];
+  int got = 0;
+  for (int i = 0; i < 3; i++) {
+    long mm = sonarPingMm(s);
+    if (mm > 0) v[got++] = mm;
+    delay(60);
+  }
+  if (got == 0) return -1;
+  for (int i = 0; i < got; i++)
+    for (int j = i + 1; j < got; j++)
+      if (v[j] < v[i]) { long t = v[i]; v[i] = v[j]; v[j] = t; }
+  return v[got / 2];
+}
 
 // Calibration: distance from the sensor down to the surface, in mm.
 //   *_EMPTY_MM : measured with the container / aquarium empty
@@ -372,35 +409,6 @@ const int  AQUARIUM_LOW_PCT  = 60;
 long foodMm  = -1;   // last readings, -1 = no echo
 long waterMm = -1;
 
-void setupSonar(const Sonar &s) {
-  pinMode(s.trig, OUTPUT);
-  digitalWrite(s.trig, LOW);
-  pinMode(s.echo, INPUT);
-}
-
-long pingMm(const Sonar &s) {
-  digitalWrite(s.trig, LOW);  delayMicroseconds(2);
-  digitalWrite(s.trig, HIGH); delayMicroseconds(10);
-  digitalWrite(s.trig, LOW);
-  unsigned long us = pulseIn(s.echo, HIGH, 30000);   // 30 ms ~ 5 m: never hang
-  return us ? (long)(us * 0.343 / 2) : -1;
-}
-
-// Median of 3 pings. Each ping waits 60 ms so the two sensors never hear each other's echo.
-long readMm(const Sonar &s) {
-  long v[3];
-  int n = 0;
-  for (int i = 0; i < 3; i++) {
-    long d = pingMm(s);
-    if (d > 0) v[n++] = d;
-    delay(60);
-  }
-  if (n == 0) return -1;
-  for (int i = 0; i < n; i++)
-    for (int j = i + 1; j < n; j++)
-      if (v[j] < v[i]) { long t = v[i]; v[i] = v[j]; v[j] = t; }
-  return v[n / 2];
-}
 
 // Height of the contents above the empty level (mm)
 long levelAboveEmpty(long distMm, long emptyMm) { return max(0L, emptyMm - distMm); }
@@ -416,8 +424,8 @@ int foodPercent(long mm)  { return levelPercent(mm, FOOD_EMPTY_MM, FOOD_FULL_MM)
 int waterPercent(long mm) { return levelPercent(mm, AQUARIUM_EMPTY_MM, AQUARIUM_FULL_MM); }
 
 void readLevels() {
-  foodMm  = readMm(foodSonar);
-  waterMm = readMm(waterSonar);
+  foodMm  = sonarReadMm(foodSonar);   // median of 3 pings, 60 ms apart
+  waterMm = sonarReadMm(waterSonar);
   Serial.printf(" LEVEL    : food %ld mm%s  water %ld mm%s\n",
                 foodMm, foodMm < 0 ? " (no echo)" : "", waterMm, waterMm < 0 ? " (no echo)" : "");
 
@@ -589,22 +597,44 @@ void pollControl() {
   }
 }
 
-// ---------- Feeder (servo) ----------
-// Servo signal -> D26. Power the servo from 5 V (an MG996R needs its own 5-6 V supply
-// with GND joined to the ESP32 GND).
+// ---------- Feeder (SG90 360 deg servo) ----------
+// Signal (orange) -> D26, red -> VIN (5 V), brown -> GND.
+// A 360 servo can't go to an angle: write() sets the speed (90 = stop).
+// One portion = turn one way, short pause, turn back, then detach() to stop.
+// Tune the numbers with: pio run -e servo_test -t upload -t monitor
 const int PIN_FEEDER        = 26;
-const int FEEDER_CLOSED_DEG = 0;     // chute closed
-const int FEEDER_OPEN_DEG   = 90;    // chute open (adjust to the mechanism)
-const int FEEDER_OPEN_MS    = 400;   // how long the chute stays open per portion
+const int FEEDER_SPEED      = 110;   // turn one way (90 = stop, further from 90 = faster)
+const int FEEDER_TIME_MS    = 400;   // how long it turns one way
+const int FEEDER_BACK_SPEED = 80;    // turn back (below 90 = other way)
+const int FEEDER_BACK_MS    = 400;   // how long it turns back
+const int FEEDER_PAUSE_MS   = 300;   // pause between portions
 const int FEEDER_MAX_PORTIONS = 5;
 Servo feederServo;
 
-void setupFeeder() {
-  feederServo.attach(PIN_FEEDER, 500, 2400);
-  feederServo.write(FEEDER_CLOSED_DEG);   // always start closed
-  delay(500);
-  feederServo.detach();                   // no jitter / hum while idle
+// Stop: cut the signal and hold the pin LOW
+void feederStop() {
+  if (feederServo.attached()) feederServo.detach();
+  pinMode(PIN_FEEDER, OUTPUT);
+  digitalWrite(PIN_FEEDER, LOW);
 }
+
+void feederSpin(int speed, int ms) {
+  feederServo.attach(PIN_FEEDER);
+  feederServo.write(speed);
+  delay(ms);
+  feederStop();
+}
+
+void feederDispense(int portions) {
+  for (int i = 0; i < portions; i++) {
+    feederSpin(FEEDER_SPEED, FEEDER_TIME_MS);        // turn one way
+    delay(300);
+    feederSpin(FEEDER_BACK_SPEED, FEEDER_BACK_MS);   // turn back
+    if (i < portions - 1) delay(FEEDER_PAUSE_MS);
+  }
+}
+
+void setupFeeder() { feederStop(); }   // make sure it is not spinning at boot
 
 void reportFeeder(bool on, const char *note = nullptr) {
   if (!ensureToken()) return;
@@ -634,15 +664,7 @@ void feed(int portions, const char *by) {
   Serial.printf(" FEEDER   : %d portion(s) (by %s)\n", portions, by);
   reportFeeder(true);
 
-  feederServo.attach(PIN_FEEDER, 500, 2400);
-  for (int i = 0; i < portions; i++) {
-    feederServo.write(FEEDER_OPEN_DEG);
-    delay(FEEDER_OPEN_MS);
-    feederServo.write(FEEDER_CLOSED_DEG);
-    delay(500);
-  }
-  delay(300);
-  feederServo.detach();
+  feederDispense(portions);
 
   reportFeeder(false);
   JsonDocument log;
@@ -854,8 +876,8 @@ void setup() {
   Serial.println();
 
   setupFeeder();
-  setupSonar(foodSonar);
-  setupSonar(waterSonar);
+  sonarSetup(foodSonar);
+  sonarSetup(waterSonar);
   setupWaterTemp();
 
   connectWifi();
@@ -888,7 +910,8 @@ void setup() {
   }
   Serial.printf(" Pumps    : drain D%d, refill D%d (relay active %s)\n",
                 PIN_DRAIN, PIN_REFILL, RELAY_ACTIVE_LOW ? "LOW" : "HIGH");
-  Serial.printf(" Feeder   : servo D%d\n", PIN_FEEDER);
+  Serial.printf(" Feeder   : 360 servo D%d, write(%d) %d ms, back write(%d) %d ms per portion\n",
+                PIN_FEEDER, FEEDER_SPEED, FEEDER_TIME_MS, FEEDER_BACK_SPEED, FEEDER_BACK_MS);
   Serial.printf(" Sonar    : food trig D%d echo D%d, water trig D%d echo D%d\n",
                 foodSonar.trig, foodSonar.echo, waterSonar.trig, waterSonar.echo);
   if (WiFi.status() == WL_CONNECTED && ensureToken()) {
