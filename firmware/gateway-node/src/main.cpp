@@ -36,6 +36,7 @@
 //   rx/sensor/control    -- cloudQueue   (CloudJob*,   32) -->  cloudTask  (fire and forget)
 //   cloudTask            -- actuatorQueue(ActuatorCmd,  8) -->  controlTask (switches, feed)
 //   sensorTask -> rxTask : water temperature, shared variables guarded by tempMutex
+//   onEcho ISR (E2)      -- task notification -->            sensorTask  (HC-SR04 echo timed by interrupt)
 //
 //  Only cloudTask touches Wi-Fi/HTTP and the Firebase token, so those need no lock;
 //  only controlTask touches the relays, the servo and the e-stop state.
@@ -424,22 +425,65 @@ struct Sonar { int trig; int echo; };
 const Sonar foodSonar  = {PIN_FOOD_TRIG,  PIN_FOOD_ECHO};
 const Sonar waterSonar = {PIN_WATER_TRIG, PIN_WATER_ECHO};
 
+// ---- E2: the echo pulse is timed by an interrupt, not by pulseIn() ----
+// pulseIn() spins the CPU for up to 30 ms waiting on the echo pin (busy polling). Instead:
+//  1. sensorTask fires TRIG, then sleeps on a task notification (uses no CPU)
+//  2. onEcho() ISR runs on every edge of ECHO: rising edge -> remember micros(),
+//     falling edge -> store the pulse width and wake sensorTask
+//  3. sensorTask wakes up and turns the width into mm (deferred processing)
+// The edges are timestamped inside the ISR, so the reading stays correct even if a
+// higher-priority task (control / rx) runs while the echo is in flight.
+const uint32_t ECHO_MAX_US  = 30000;   // longer = out of range (~5 m); "no object" gives a ~38 ms pulse
+const uint32_t ECHO_WAIT_MS = 50;      // give up if the falling edge hasn't arrived by then
+
+const Sonar *volatile activeSonar = nullptr;   // the sonar being pinged; the ISR ignores the other one
+volatile TaskHandle_t sonarWaiter = nullptr;   // the task to wake (sensorTask)
+volatile uint32_t     echoRiseUs  = 0;
+volatile uint32_t     echoWidthUs = 0;
+volatile uint32_t     echoIsrCount = 0;   // edges handled; shown in the RTOS stats line as proof the ISR runs
+
+void IRAM_ATTR onEcho(void *arg) {
+  const Sonar *s = (const Sonar *)arg;
+  if (s != activeSonar) return;
+  echoIsrCount++;
+  uint32_t now = micros();
+  if (digitalRead(s->echo)) { echoRiseUs = now; return; }   // rising edge: echo started
+  if (echoRiseUs == 0) return;                               // falling edge without a rising one
+  echoWidthUs = now - echoRiseUs;                            // falling edge: echo finished
+  activeSonar = nullptr;                                     // one measurement per ping
+  BaseType_t woken = pdFALSE;
+  vTaskNotifyGiveFromISR(sonarWaiter, &woken);
+  portYIELD_FROM_ISR(woken);   // switch to sensorTask now if it outranks the task we interrupted
+}
+
+// Call from setup() (core 1), so the ISR also runs on core 1, away from the Wi-Fi interrupts on core 0
 void sonarSetup(const Sonar &s) {
   pinMode(s.trig, OUTPUT);
   digitalWrite(s.trig, LOW);
   pinMode(s.echo, INPUT);
+  attachInterruptArg(s.echo, onEcho, (void *)&s, CHANGE);
 }
 
 // One ping: distance in mm, or -1 if no echo / closer than 2 cm
 long sonarPingMm(const Sonar &s) {
+  ulTaskNotifyTake(pdTRUE, 0);   // clear a late wake-up left over from the previous ping
+  echoRiseUs  = 0;
+  echoWidthUs = 0;
+  sonarWaiter = xTaskGetCurrentTaskHandle();
+  activeSonar = &s;
+
   digitalWrite(s.trig, LOW);
   delayMicroseconds(2);
   digitalWrite(s.trig, HIGH);
   delayMicroseconds(10);
   digitalWrite(s.trig, LOW);
-  unsigned long us = pulseIn(s.echo, HIGH, 30000);   // 30 ms timeout (~5 m)
-  if (us == 0) return -1;
-  long mm = (long)(us * 0.343f / 2);                  // speed of sound 0.343 mm/us, there and back
+
+  // Sleep until the ISR reports the falling edge (or time out: no echo)
+  bool woke = ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS(ECHO_WAIT_MS)) > 0;
+  activeSonar = nullptr;
+  uint32_t us = echoWidthUs;
+  if (!woke || us == 0 || us > ECHO_MAX_US) return -1;
+  long mm = (long)(us * 0.343f / 2);   // speed of sound 0.343 mm/us, there and back
   return mm < 20 ? -1 : mm;
 }
 
@@ -1138,10 +1182,11 @@ void loop() {
   vTaskDelay(pdMS_TO_TICKS(30000));
   // On ESP32 the high-water mark is in bytes: the least free stack each task has ever had
   Serial.printf(" RTOS     : free heap %lu B (min %lu) | stack free B: control %u rx %u sensor %u cloud %u | "
-                "cloudQ %u/32 rxQ %u/16 | dropped jobs %lu readings %lu\n",
+                "cloudQ %u/32 rxQ %u/16 | dropped jobs %lu readings %lu | echo ISR %lu\n",
                 (unsigned long)ESP.getFreeHeap(), (unsigned long)ESP.getMinFreeHeap(),
                 (unsigned)uxTaskGetStackHighWaterMark(hControl), (unsigned)uxTaskGetStackHighWaterMark(hRx),
                 (unsigned)uxTaskGetStackHighWaterMark(hSensor),  (unsigned)uxTaskGetStackHighWaterMark(hCloud),
                 (unsigned)uxQueueMessagesWaiting(cloudQueue), (unsigned)uxQueueMessagesWaiting(rxQueue),
-                (unsigned long)jobsDropped.load(), (unsigned long)readingsDropped.load());
+                (unsigned long)jobsDropped.load(), (unsigned long)readingsDropped.load(),
+                (unsigned long)echoIsrCount);
 }
