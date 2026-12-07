@@ -210,7 +210,7 @@ function LiveDashboard({ email }: { email: string }) {
       </div>
 
       <div className="grid gap-5 md:grid-cols-2 xl:grid-cols-3">
-        <DevicesCard devices={devices} estopOn={estopOn} />
+        <DevicesCard devices={devices} control={control} estopOn={estopOn} now={now} />
         <ScheduleCard schedule={schedule} feedLog={feedLog} waterChange={waterChange} tdsForecast={forecasts.tds ?? null} now={now} />
         <AlertsCard alerts={alerts} now={now} />
       </div>
