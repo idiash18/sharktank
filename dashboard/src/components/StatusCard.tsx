@@ -41,8 +41,9 @@ export default function StatusCard({
   for (const key of Object.keys(evals) as MetricKey[]) {
     const e = evals[key];
     const name = METRICS[key].label === "pH" ? "pH" : METRICS[key].label;
+    // Same levels as the tiles: red = too high / too low, orange = near a limit.
     if (e.level === "bad") items.push({ level: "bad", text: `${name} is ${e.tag.toLowerCase()}` });
-    else if (e.level === "watch") items.push({ level: "watch", text: `${name} is ${e.tag.toLowerCase()}` });
+    else if (e.level === "watch") items.push({ level: "watch", text: `${name} is near its limit` });
     else if (e.level === "unknown") items.push({ level: "watch", text: `${name} sensor has no signal` });
   }
   items.push(...extraItems);
@@ -55,7 +56,7 @@ export default function StatusCard({
     : items.some((i) => i.level === "bad") ? "bad" : items.length ? "watch" : "good";
   const headline = {
     good: "Your tank is healthy",
-    watch: "Your tank is healthy",
+    watch: "Keep an eye on your tank",
     bad: "Your tank needs attention",
     unknown: nodeStaleMs !== null ? "Sensor node is offline" : "No readings from the sensor node",
   }[level];
@@ -101,7 +102,7 @@ export default function StatusCard({
     <section className={`grid gap-6 rounded-2xl border bg-gradient-to-br p-6 md:grid-cols-[1fr_auto] ${tone}`}>
       <div>
         <p className="text-xs font-semibold tracking-wider text-slate-500">TANK STATUS</p>
-        <h2 className={`mt-1 text-2xl font-bold tracking-tight ${level === "bad" ? "text-rose-700" : "text-slate-900"}`}>
+        <h2 className={`mt-1 text-2xl font-bold tracking-tight ${level === "bad" ? "text-rose-700" : level === "watch" ? "text-amber-700" : level === "good" ? "text-emerald-700" : "text-slate-900"}`}>
           {estopOn ? "Emergency stop is on" : headline}
         </h2>
         <p className="mt-2 max-w-2xl text-[15px] leading-relaxed text-slate-700">
