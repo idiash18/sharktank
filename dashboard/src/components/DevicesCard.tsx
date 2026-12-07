@@ -2,13 +2,12 @@
 
 import { useState } from "react";
 import { DEVICES } from "@/lib/config";
-import { setDevice, type DeviceState, type Schedule } from "@/lib/data";
+import { setDevice, type DeviceState } from "@/lib/data";
 import { StatusDot } from "./ui";
 import { Card } from "./ui";
 
-export default function DevicesCard({ devices, schedule, estopOn }: {
+export default function DevicesCard({ devices, estopOn }: {
   devices: Record<string, DeviceState> | null;
-  schedule: Schedule | null;
   estopOn: boolean;
 }) {
   const [busy, setBusy] = useState<string | null>(null);
@@ -36,8 +35,7 @@ export default function DevicesCard({ devices, schedule, estopOn }: {
           let text: string;
           if (!known) text = "No status from the gateway";
           else if (st?.note) text = st.note;
-          else if (on) text = d.id === "led" && schedule?.led_on ? `On · schedule ${schedule.led_on}–${schedule.led_off ?? "?"}` : d.onText;
-          else text = "idleText" in d ? d.idleText : "Off";
+          else text = on ? d.onText : d.idleText;
 
           return (
             <li key={d.id} className="flex items-center justify-between gap-3 py-2.5">

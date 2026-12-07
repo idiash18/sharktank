@@ -43,7 +43,7 @@ export const METRICS: Record<MetricKey, MetricDef> = {
     min: 20, max: 32, safeLo: 24, safeHi: 28, stableBand: 0.5, goodWord: "Good",
   },
   ph: {
-    label: "pH", chartLabel: "pH", unit: "", decimals: 1,
+    label: "pH", chartLabel: "pH", unit: "", decimals: 2,
     min: 5.5, max: 8.5, safeLo: 6.5, safeHi: 7.5, stableBand: 0.2, goodWord: "Good",
   },
   tds: {
@@ -63,14 +63,12 @@ export const METRIC_KEYS = Object.keys(METRICS) as MetricKey[];
 
 export const FOOD_LOW_PCT = 20;
 
-// Devices shown in the Devices card. "auto" devices are run only by the
-// gateway (during a water change / on the feeding schedule), never by hand.
+// Devices shown in the Devices card (only the ones wired to the gateway).
+// Switches write control/{id} = {on, by, ts}, which the gateway's pollControl() reads.
+// "auto" devices have no switch: the feeder runs from "Feed now" and the schedule.
 export const DEVICES = [
-  { id: "filter", name: "Filter pump", onText: "Running · cleaning the water", auto: false },
-  { id: "air", name: "Air pump", onText: "Running · adding oxygen", auto: false },
-  { id: "led", name: "LED light", onText: "On", auto: false },
-  { id: "drain", name: "Drain pump", onText: "Draining", idleText: "Idle · runs during a water change", auto: true },
-  { id: "refill", name: "Refill pump", onText: "Refilling", idleText: "Idle · runs during a water change", auto: true },
+  { id: "drain", name: "Drain pump", onText: "Draining", idleText: "Off", auto: false },
+  { id: "refill", name: "Refill pump", onText: "Refilling", idleText: "Off", auto: false },
   { id: "feeder", name: "Feeder", onText: "Feeding", idleText: "Idle", auto: true },
 ] as const;
 

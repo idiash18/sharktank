@@ -83,8 +83,8 @@ export default function Header({ now, nodeTs, gatewayTs, estopOn, email }: {
         }
       >
         {estopOn
-          ? "The gateway will return every device to its normal schedule."
-          : "The gateway turns off every pump, the feeder and any water change in progress. The filter and air pump stay off until you press Resume."}
+          ? "Pumps stay off after Resume. Switch each one on again in the Devices card if you need it."
+          : "The drain and refill pumps stop immediately and the feeder will not run. After Resume, the pumps stay off until someone switches them on again."}
         {error && <p className="mt-3 text-rose-600">Could not send: {error}</p>}
       </Modal>
     </header>

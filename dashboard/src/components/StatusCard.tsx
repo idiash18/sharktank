@@ -133,13 +133,19 @@ export default function StatusCard({
             variant="primary"
             onClick={() => {
               setPortions(defaultPortions);
+              setError("");
               setPending("feed");
             }}
             disabled={estopOn || feedQueued}
           >
             {feedQueued ? "Feed queued…" : "Feed now"}
           </Button>
-          <Button onClick={() => setPending("water_change")} disabled={estopOn || waterChange?.running || waterChangeQueued}>
+          <Button
+            onClick={() => {
+              setError("");
+              setPending("water_change");
+            }}
+            disabled={estopOn || waterChange?.running || waterChangeQueued}>
             {waterChange?.running
               ? `Water change: ${waterChange.step ?? "running"}…`
               : waterChangeQueued
