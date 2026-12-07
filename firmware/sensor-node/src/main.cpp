@@ -68,10 +68,21 @@ bool sendOnce(const NodeReading &r) {
   return sendOk;
 }
 
-// The gateway sits on its Wi-Fi router's channel, which we don't know.
-// If a send fails, try channels 1-13 and stay on the one that gets an ACK.
+// Reliable delivery (E4): the gateway's radio ACKs every ESP-NOW packet (onSent reports
+// it). No ACK -> send again, up to SEND_TRIES times with a growing pause (20, 40 ms), so
+// a short burst of interference doesn't lose the reading. Still no ACK -> the gateway may
+// have moved to another channel (it follows its Wi-Fi router), so try channels 1-13 and
+// stay on the one that gets an ACK. The gateway counts lost readings from gaps in `seq`.
+const int SEND_TRIES = 3;
+
 bool sendReading(const NodeReading &r) {
-  if (sendOnce(r)) return true;
+  for (int i = 0; i < SEND_TRIES; i++) {
+    if (sendOnce(r)) {
+      if (i > 0) Serial.printf("ESP-NOW    : ACK on try %d\n", i + 1);
+      return true;
+    }
+    if (i < SEND_TRIES - 1) delay(20 << i);
+  }
   uint8_t oldCh = wifiChannel;
   for (uint8_t ch = 1; ch <= 13; ch++) {
     setChannel(ch);

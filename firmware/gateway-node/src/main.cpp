@@ -8,6 +8,7 @@
 #include <ESP32Servo.h>
 #include <OneWire.h>
 #include <DallasTemperature.h>
+#include <LittleFS.h>
 #include <sys/time.h>
 #include <atomic>
 #include <vector>
@@ -39,9 +40,10 @@
 //   cloudTask            -- actuatorQueue(ActuatorCmd,  8) -->  controlTask (switches, feed)
 //   sensorTask -> rxTask : water temperature, shared variables guarded by tempMutex
 //   onEcho ISR (E2)      -- task notification -->            sensorTask  (HC-SR04 echo timed by interrupt)
+//   cloudTask -> controlTask : resyncDevices flag (atomic) when the cloud is back after an outage (E4)
 //
-//  Only cloudTask touches Wi-Fi/HTTP and the Firebase token, so those need no lock;
-//  only controlTask touches the relays, the servo and the e-stop state.
+//  Only cloudTask touches Wi-Fi/HTTP, the Firebase token and the flash buffer (E4), so
+//  those need no lock; only controlTask touches the relays, the servo and the e-stop state.
 // ====================================================================
 
 const uint8_t ESPNOW_CHANNEL = 1;          // only used if Wi-Fi does not connect
@@ -62,6 +64,8 @@ TaskHandle_t      hControl, hRx, hSensor, hCloud;
 
 std::atomic<uint32_t> jobsDropped{0};     // cloud jobs dropped because cloudQueue was full
 std::atomic<uint32_t> readingsDropped{0}; // ESP-NOW readings dropped because rxQueue was full
+std::atomic<uint32_t> jobsOffline{0};     // cloud jobs skipped while the cloud was down (not readings: those are stored)
+std::atomic<bool>     resyncDevices{false}; // cloudTask -> controlTask: cloud is back, report the real pump/feeder state
 
 struct NodeStats {
   bool     seen = false;
@@ -77,7 +81,46 @@ String   idToken;
 uint32_t tokenAt = 0;
 const uint32_t TOKEN_LIFETIME_MS = 50UL * 60 * 1000;   // Firebase tokens last 60 min; renew at 50
 
-String httpText(int code) { return code > 0 ? String(code) : HTTPClient::errorToString(code); }
+// ---------- Cloud up/down (E4) - cloudTask only ----------
+// When the Internet or Firebase is down, every HTTPS call would block cloudTask for seconds
+// (DNS/TLS timeouts) and the job queues would overflow. So after a network failure the
+// cloud is marked DOWN: firebaseSend() returns CLOUD_OFFLINE at once, readings go to the
+// flash buffer (see "Store-and-forward"), and only one probe request is let through every
+// CLOUD_PROBE_MS. The first request that gets an answer from Firebase marks it UP again.
+const int      CLOUD_OFFLINE  = -100;   // firebaseSend(): not tried, the cloud is down
+const uint32_t CLOUD_PROBE_MS = 15000;
+
+std::atomic<bool> cloudUp{true};        // written by cloudTask, read by loop() for the stats
+uint32_t cloudDownAt    = 0;            // last failure (the next probe is CLOUD_PROBE_MS later)
+uint32_t cloudDownSince = 0;            // start of this outage
+bool     cloudCameBack  = false;        // set when the cloud is UP again; cloudTask reports it
+
+String httpText(int code) {
+  if (code == CLOUD_OFFLINE) return "cloud offline";
+  return code > 0 ? String(code) : HTTPClient::errorToString(code);
+}
+
+void markCloudDown(const String &why) {
+  if (cloudUp) {
+    Serial.printf(" Cloud    : DOWN (%s) - readings are kept in flash until it is back\n", why.c_str());
+    cloudDownSince = millis();
+  }
+  cloudUp = false;
+  cloudDownAt = millis();
+}
+
+void markCloudUp() {
+  if (cloudUp) return;
+  cloudUp = true;
+  cloudCameBack = true;
+  Serial.printf(" Cloud    : UP again after %lu s\n", (unsigned long)((millis() - cloudDownSince) / 1000));
+}
+
+// May cloudTask try the network now? (yes when up, or when the next probe is due)
+bool cloudReachable() {
+  if (WiFi.status() != WL_CONNECTED) { markCloudDown("Wi-Fi not connected"); return false; }
+  return cloudUp || millis() - cloudDownAt >= CLOUD_PROBE_MS;
+}
 
 bool firebaseLogin() {
   if (WiFi.status() != WL_CONNECTED) return false;
@@ -110,8 +153,10 @@ bool firebaseLogin() {
 }
 
 bool ensureToken() {
-  if (WiFi.status() != WL_CONNECTED) return false;
-  if (idToken.isEmpty() || millis() - tokenAt > TOKEN_LIFETIME_MS) return firebaseLogin();
+  if (!cloudReachable()) return false;
+  if (idToken.isEmpty() || millis() - tokenAt > TOKEN_LIFETIME_MS) {
+    if (!firebaseLogin()) { markCloudDown("login failed"); return false; }
+  }
   return true;
 }
 
@@ -140,6 +185,7 @@ int firebaseRequest(const char *method, const String &path, const String &json, 
 }
 
 int firebaseSend(const char *method, const String &path, const String &json, String *response = nullptr) {
+  if (!ensureToken()) return CLOUD_OFFLINE;
   if (!fbClientReady) {
     fbClient.setCACert(ROOT_CA_PEM);   // verify the server certificate against ROOT_CA_PEM
     fbHttp.setReuse(true);
@@ -149,6 +195,8 @@ int firebaseSend(const char *method, const String &path, const String &json, Str
   if (code < 0) code = firebaseRequest(method, path, json, response);   // stale keep-alive -> retry once
   if (code == 401 && firebaseLogin())                                   // token expired early -> login, retry once
     code = firebaseRequest(method, path, json, response);
+  if (code < 0 || code >= 500) markCloudDown(String(method) + " " + path + ": " + httpText(code));
+  else                         markCloudUp();                          // Firebase answered
   return code;
 }
 
@@ -156,13 +204,27 @@ int firebaseSend(const char *method, const String &path, const String &json, Str
 // Extra name/value boxes under an alert (Discord only; the dashboard gets just the title)
 struct AlertField { const char *name; String value; };
 
+// One sensor-node reading for readings/{node} (history). Fixed size, so it can be stored
+// as-is in the flash buffer (E4). Keep it the same, or delete /e4buf.bin, when changing it.
+struct StoredReading {
+  uint64_t tsMs;          // Unix ms when it was measured, 0 = NTP had not set the clock yet
+  uint32_t bootId;        // random number per boot: tsMs can be worked out later only in the same boot
+  uint32_t capturedMs;    // millis() when it was measured
+  char     node[8];
+  uint32_t seq, rx, lost;
+  float    ph, temp, turb, tds, phV, turbV, tdsV;
+  uint8_t  ok;            // bit 0 temp, 1 pH, 2 turbidity, 3 TDS
+  bool     hasStats;      // rx/lost are valid
+};
+
 // A job is created with `new` by the sending task; the pointer goes through cloudQueue
 // and cloudTask deletes it after running it (ownership moves with the pointer).
 struct CloudJob {
-  enum Kind : uint8_t { HTTP, ALERT } kind;
+  enum Kind : uint8_t { HTTP, ALERT, READING } kind;
   String method, path, body;          // HTTP: one Firebase request
   String type, level, title;          // ALERT: Firebase alerts/ + Discord
   std::vector<AlertField> fields;
+  StoredReading rec;                  // READING: history, stored in flash if the cloud is down
 };
 
 // Never blocks: if the queue is full the job is dropped and counted (shown in the RTOS stats).
@@ -310,7 +372,7 @@ void raiseAlert(const char *type, const char *level, const String &title,
 
 // cloudTask: send one alert (token already checked)
 void sendAlert(const CloudJob &j) {
-  bool sent = discordEnabled(j.type.c_str()) && sendDiscord(j.type.c_str(), j.level.c_str(), j.title, j.fields);
+  bool sent = discordEnabled(j.type.c_str()) && cloudUp && sendDiscord(j.type.c_str(), j.level.c_str(), j.title, j.fields);
 
   JsonDocument doc;
   doc["title"]   = j.title;
@@ -814,6 +876,183 @@ uint64_t nowMs() {
 
 bool clockSynced() { return time(nullptr) > 1700000000; }   // NTP has set the clock
 
+// ======================= Store-and-forward (E4) - cloudTask only =======================
+// readings/{node} is the history the dashboard charts and the AI learns from, so a reading
+// must not be lost while the Internet or Firebase is down. Then cloudTask appends it to a
+// file in flash (LittleFS on the "spiffs" partition, so it also survives a reboot) and,
+// once the cloud is UP again, uploads the stored readings oldest first, BUFFER_BATCH per
+// request, in between the live jobs:
+//  - each keeps the time it was measured (ts from NTP), not the time it was uploaded
+//  - its key is a Firebase-style push id made from that time, so it sorts into the right
+//    place in readings/{node}; the random part comes from boot id + seq, so if an upload
+//    is repeated (reply lost, reboot before the position was saved) the same keys are
+//    written again: no duplicates
+//  - latest/*, the heartbeat and alerts are not stored: the next value replaces them anyway
+// Files: /e4buf.bin = StoredReading records, appended; /e4pos.bin = how many are uploaded.
+const char    *BUF_FILE     = "/e4buf.bin";
+const char    *POS_FILE     = "/e4pos.bin";
+const uint32_t BUFFER_MAX   = 4320;   // 6 h of readings at one per 5 s (~300 KB of the 1.4 MB partition)
+const int      BUFFER_BATCH = 20;     // stored readings per upload request
+
+bool     fsOk = false;
+uint32_t bootId = 0;
+uint32_t bufCount = 0;                     // records in BUF_FILE
+uint32_t bufSent  = 0;                     // of those, already uploaded
+std::atomic<uint32_t> bufPendingStat{0};   // bufCount - bufSent, for the stats in loop()
+std::atomic<uint32_t> bufDropped{0};       // readings lost because the buffer was full
+
+uint32_t bufferPending() { return bufCount - bufSent; }
+
+void bufferSavePos() {
+  File p = LittleFS.open(POS_FILE, "w");
+  if (p) { p.write((const uint8_t *)&bufSent, sizeof(bufSent)); p.close(); }
+  bufPendingStat = bufferPending();
+}
+
+void bufferClear() {
+  LittleFS.remove(BUF_FILE);
+  LittleFS.remove(POS_FILE);
+  bufCount = bufSent = 0;
+  bufPendingStat = 0;
+}
+
+// setup(): mount the file system and pick up readings left from before a reboot
+void bufferBegin() {
+  bootId = esp_random();
+  fsOk = LittleFS.begin(true);   // true = format the partition the first time
+  if (!fsOk) { Serial.println(" Buffer   : LittleFS mount failed - offline readings will be lost"); return; }
+  File f = LittleFS.open(BUF_FILE, "r");
+  bufCount = f ? f.size() / sizeof(StoredReading) : 0;
+  if (f) f.close();
+  File p = LittleFS.open(POS_FILE, "r");
+  bufSent = 0;
+  if (p) { p.read((uint8_t *)&bufSent, sizeof(bufSent)); p.close(); }
+  if (bufSent >= bufCount) bufferClear();
+  bufPendingStat = bufferPending();
+  Serial.printf(" Buffer   : flash OK, %lu stored readings waiting to be uploaded\n", (unsigned long)bufferPending());
+}
+
+void bufferAppend(const StoredReading &rec) {
+  if (!fsOk || bufCount >= BUFFER_MAX) { bufDropped++; return; }
+  File f = LittleFS.open(BUF_FILE, "a");
+  if (!f || f.write((const uint8_t *)&rec, sizeof(rec)) != sizeof(rec)) {
+    if (f) f.close();
+    bufDropped++;
+    return;
+  }
+  f.close();
+  bufCount++;
+  bufPendingStat = bufferPending();
+  Serial.printf(" Buffer   : stored %s #%lu in flash (%lu waiting)\n", rec.node, (unsigned long)rec.seq,
+                (unsigned long)bufferPending());
+}
+
+// Measurement time in Unix ms, or 0 if it can't be known (measured before NTP, in an earlier boot)
+uint64_t readingTs(const StoredReading &rec) {
+  if (rec.tsMs) return rec.tsMs;
+  if (rec.bootId == bootId && clockSynced()) return nowMs() - (millis() - rec.capturedMs);
+  return 0;
+}
+
+// Firebase-style push id: 8 chars of time + 12 chars from `seed`; sorts by time like POST keys
+String pushIdFor(uint64_t ms, uint64_t seed) {
+  static const char C[] = "-0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ_abcdefghijklmnopqrstuvwxyz";
+  char id[21];
+  for (int i = 7; i >= 0; i--) { id[i] = C[ms % 64]; ms /= 64; }
+  for (int i = 8; i < 20; i++) {
+    seed = seed * 6364136223846793005ULL + 1442695040888963407ULL;   // LCG step
+    id[i] = C[seed >> 58];
+  }
+  id[20] = '\0';
+  return String(id);
+}
+
+// The fields of readings/{node} and latest/{node} (shape from dashboard/SCHEMA.md;
+// a failed sensor is left out). `ts` is added by the caller.
+void readingToJson(const StoredReading &s, JsonObject o) {
+  bool tempOk = s.ok & 1, phOk = s.ok & 2, turbOk = s.ok & 4, tdsOk = s.ok & 8;
+  o["node"] = s.node;
+  o["seq"]  = s.seq;
+  if (phOk)   o["ph"] = s.ph;
+  if (tempOk) o["water_temp"] = s.temp;
+  if (turbOk) o["turbidity"] = s.turb;
+  if (tdsOk)  o["tds"] = s.tds;
+  o["ph_v"]   = s.phV;
+  o["turb_v"] = s.turbV;
+  o["tds_v"]  = s.tdsV;
+  o["temp_ok"] = tempOk;
+  o["ph_ok"]   = phOk;
+  o["turb_ok"] = turbOk;
+  o["tds_ok"]  = tdsOk;
+  if (s.hasStats) {
+    o["rx"]   = s.rx;
+    o["lost"] = s.lost;
+  }
+}
+
+// Network failure or server error: worth trying again later. Other errors (400, 403) never fix themselves.
+bool retryLater(int code) { return code == CLOUD_OFFLINE || code < 0 || code >= 500; }
+
+// cloudTask: a new reading for readings/{node}; stored in flash if it can't be uploaded now
+void uploadReading(StoredReading &rec) {
+  if (!rec.tsMs) rec.tsMs = readingTs(rec);   // fix the time now, while we are still in the same boot
+  JsonDocument doc;
+  readingToJson(rec, doc.to<JsonObject>());
+  if (rec.tsMs) doc["ts"] = rec.tsMs;
+  else          doc["ts"][".sv"] = "timestamp";
+  String json;
+  serializeJson(doc, json);
+  int code = firebaseSend("POST", String("readings/") + rec.node, json);
+  if (code == 200) return;
+  if (retryLater(code)) bufferAppend(rec);
+  else Serial.printf(" Firebase : POST readings/%s failed (%s), not stored\n", rec.node, httpText(code).c_str());
+}
+
+// cloudTask: upload the next BUFFER_BATCH stored readings in one multi-path PATCH on readings/
+void bufferFlush() {
+  if (!bufferPending() || !clockSynced()) return;
+  File f = LittleFS.open(BUF_FILE, "r");
+  if (!f || !f.seek(bufSent * sizeof(StoredReading))) {
+    if (f) f.close();
+    Serial.println(" Buffer   : file unreadable - cleared");
+    bufferClear();
+    return;
+  }
+  JsonDocument batch;
+  StoredReading rec;
+  uint32_t n = 0;
+  while (n < (uint32_t)BUFFER_BATCH && bufSent + n < bufCount &&
+         f.read((uint8_t *)&rec, sizeof(rec)) == sizeof(rec)) {
+    rec.node[sizeof(rec.node) - 1] = '\0';
+    uint64_t ts = readingTs(rec);
+    bool guessed = ts == 0;                 // earlier boot, measured before NTP: time unknown
+    if (guessed) ts = nowMs();
+    uint64_t seed = ((uint64_t)rec.bootId << 32) ^ rec.seq ^ ((uint64_t)rec.capturedMs << 16);
+    JsonObject o = batch[String(rec.node) + "/" + pushIdFor(ts, seed)].to<JsonObject>();
+    readingToJson(rec, o);
+    o["ts"] = ts;
+    o["buffered"] = true;                   // uploaded late, from the flash buffer
+    if (guessed) o["ts_unknown"] = true;
+    n++;
+  }
+  f.close();
+  if (n == 0) { bufferClear(); return; }
+
+  String json;
+  serializeJson(batch, json);
+  int code = firebaseSend("PATCH", "readings", json);
+  if (code != 200 && retryLater(code)) return;   // still down: keep them, try again later
+  if (code != 200) Serial.printf(" Buffer   : %lu readings rejected (%s), skipped\n", (unsigned long)n, httpText(code).c_str());
+  bufSent += n;
+  if (bufSent >= bufCount) {
+    bufferClear();
+    Serial.println(" Buffer   : all stored readings uploaded");
+  } else {
+    bufferSavePos();
+    Serial.printf(" Buffer   : uploaded %lu, %lu still waiting\n", (unsigned long)n, (unsigned long)bufferPending());
+  }
+}
+
 // ---------- Polling Firebase - cloudTask ----------
 // Reads control/ and hands the snapshot to controlTask, which decides what the pumps do.
 void pollControl() {
@@ -1012,27 +1251,30 @@ void handleReading(NodeReading &r) {
   printValue("Turbidity",  turbOk, r.turbidityNtu, "NTU", 1, r.turbVolt, true);
   printValue("TDS",        tdsOk,  r.tdsPpm,       "ppm", 1, r.tdsVolt,  true);
 
-  // ---- Upload (shape from shark-tank-dashboard/SCHEMA.md; a failed sensor is left out) ----
-  JsonDocument doc;
-  doc["node"] = r.nodeId;
-  doc["seq"]  = r.seq;
-  if (phOk)   doc["ph"] = r.ph;
-  if (tempOk) doc["water_temp"] = r.waterTempC;
-  if (turbOk) doc["turbidity"] = r.turbidityNtu;
-  if (tdsOk)  doc["tds"] = r.tdsPpm;
-  doc["ph_v"]   = r.phVolt;
-  doc["turb_v"] = r.turbVolt;
-  doc["tds_v"]  = r.tdsVolt;
-  doc["temp_ok"] = tempOk;
-  doc["ph_ok"]   = phOk;
-  doc["turb_ok"] = turbOk;
-  doc["tds_ok"]  = tdsOk;
+  // ---- Upload ----
+  StoredReading rec = {};
+  rec.tsMs = clockSynced() ? nowMs() : 0;   // the time it was measured, kept if it has to wait in flash
+  rec.bootId = bootId;
+  rec.capturedMs = millis();
+  strlcpy(rec.node, r.nodeId, sizeof(rec.node));
+  rec.seq = r.seq;
+  rec.ph = r.ph;  rec.temp = r.waterTempC;  rec.turb = r.turbidityNtu;  rec.tds = r.tdsPpm;
+  rec.phV = r.phVolt;  rec.turbV = r.turbVolt;  rec.tdsV = r.tdsVolt;
+  rec.ok = (tempOk ? 1 : 0) | (phOk ? 2 : 0) | (turbOk ? 4 : 0) | (tdsOk ? 8 : 0);
   if (s) {
-    doc["rx"]   = s->received;
-    doc["lost"] = s->lost;
+    rec.hasStats = true;
+    rec.rx = s->received;
+    rec.lost = s->lost;
   }
-  cloudWrite("PUT",  String("latest/") + r.nodeId, doc);     // what the dashboard shows now
-  cloudWrite("POST", String("readings/") + r.nodeId, doc);   // history
+
+  JsonDocument doc;
+  readingToJson(rec, doc.to<JsonObject>());
+  cloudWrite("PUT", String("latest/") + r.nodeId, doc);   // what the dashboard shows now (not stored when offline)
+
+  CloudJob *j = new CloudJob();                            // history: stored in flash if the cloud is down
+  j->kind = CloudJob::READING;
+  j->rec = rec;
+  enqueueJob(j);
 
   // ---- Alerts ----
   checkFault("Water temp", tempFault, tempOk);
@@ -1058,6 +1300,10 @@ void controlTask(void *) {
       else                                feed(c.portions, c.by);
     }
     checkPumpSafety();
+    if (resyncDevices.exchange(false)) {   // E4: cloud is back, the dashboard may show an old state
+      for (auto &p : pumps) reportPump(p, nullptr);
+      reportFeeder(false);                 // feed() runs inside this task, so the feeder is idle here
+    }
   }
 }
 
@@ -1100,25 +1346,40 @@ void sensorTask(void *) {
   }
 }
 
-// Priority 1. Runs queued jobs one at a time and polls control/, commands/ and the
-// feed schedule on time.
+// Priority 1. Runs queued jobs one at a time, polls control/, commands/ and the feed
+// schedule on time, and uploads stored readings (E4) whenever nothing else is waiting.
+// While the cloud is DOWN every Firebase call returns at once (no blocking), so the
+// queues keep draining: readings go to flash, other jobs are skipped.
 void cloudTask(void *) {
   uint32_t lastControl = 0, lastCommands = 0, lastSchedule = 0;
   for (;;) {
+    if (cloudCameBack) {
+      cloudCameBack = false;
+      resyncDevices = true;   // state changes made while offline (failsafe pump off) were not uploaded
+      raiseAlert("offline", "info", "Gateway is back online",
+                 {{"Offline for", String((millis() - cloudDownSince) / 1000) + " s"},
+                  {"Stored readings to upload", String(bufferPending())}});
+    }
+
     CloudJob *j;
+    bool backlog = cloudUp && bufferPending() > 0 && clockSynced();   // bufferFlush() needs the real time
     // Urgent jobs (pump/feeder state) first; otherwise wait at most 100 ms for a normal
-    // job, so the polls below still run on schedule
+    // job (not at all if stored readings are waiting), so the polls still run on schedule
     if (xQueueReceive(urgentQueue, &j, 0) == pdTRUE ||
-        xQueueReceive(cloudQueue, &j, pdMS_TO_TICKS(100)) == pdTRUE) {
-      if (ensureToken()) {   // offline: the job is dropped (as before); E4 store-and-forward would keep it
-        if (j->kind == CloudJob::ALERT) {
-          sendAlert(*j);
-        } else {
-          int code = firebaseSend(j->method.c_str(), j->path, j->body);
-          if (code != 200) Serial.printf(" Firebase : %s %s failed (%s)\n", j->method.c_str(), j->path.c_str(), httpText(code).c_str());
-        }
+        xQueueReceive(cloudQueue, &j, pdMS_TO_TICKS(backlog ? 0 : 100)) == pdTRUE) {
+      if (j->kind == CloudJob::READING) {
+        uploadReading(j->rec);
+      } else if (!ensureToken()) {
+        jobsOffline++;
+      } else if (j->kind == CloudJob::ALERT) {
+        sendAlert(*j);
+      } else {
+        int code = firebaseSend(j->method.c_str(), j->path, j->body);
+        if (code != 200) Serial.printf(" Firebase : %s %s failed (%s)\n", j->method.c_str(), j->path.c_str(), httpText(code).c_str());
       }
       delete j;
+    } else if (backlog) {
+      bufferFlush();
     }
 
     if (millis() - lastControl >= CONTROL_POLL_MS) {
@@ -1148,6 +1409,7 @@ void setup() {
   sonarSetup(foodSonar);
   sonarSetup(waterSonar);
   setupWaterTemp();
+  bufferBegin();   // E4: flash buffer for readings taken while the cloud is down
 
   connectWifi();
   configTime(7 * 3600, 0, "pool.ntp.org", "time.google.com");   // real time for command expiry
@@ -1208,6 +1470,9 @@ void setup() {
 void loop() {
   vTaskDelay(pdMS_TO_TICKS(30000));
   // On ESP32 the high-water mark is in bytes: the least free stack each task has ever had
+  Serial.printf(" E4       : cloud %s | stored readings waiting %lu, lost (buffer full) %lu | jobs skipped offline %lu\n",
+                cloudUp ? "UP" : "DOWN", (unsigned long)bufPendingStat.load(), (unsigned long)bufDropped.load(),
+                (unsigned long)jobsOffline.load());
   Serial.printf(" RTOS     : free heap %lu B (min %lu) | stack free B: control %u rx %u sensor %u cloud %u | "
                 "cloudQ %u/32 urgentQ %u/16 rxQ %u/16 | dropped jobs %lu readings %lu | echo ISR %lu\n",
                 (unsigned long)ESP.getFreeHeap(), (unsigned long)ESP.getMinFreeHeap(),

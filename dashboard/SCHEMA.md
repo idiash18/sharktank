@@ -9,7 +9,7 @@ on the dashboard.
 |---|---|---|---|
 | `latest/node1` | gateway (exists) | R | `{node, seq, ts, ph, water_temp, turbidity, tds, *_ok, rx, lost}` – a missing sensor is omitted |
 | `latest/gateway` | gateway (exists) | R | `{ts, air_temp, humidity, pressure, lux, distance_mm, water_level_mm, water_pct?, food_mm, food_level_mm, rssi, uptime_s}` – `*_mm`: HC-SR04 distance to the surface; `*_level_mm`: height above the empty level; `water_pct` / `tanks/food` only once the gateway has a FULL distance |
-| `readings/{id}/{push}` | gateway (exists) | R (fallback) | same as `latest/{id}`; dashboard loads only the last 2000 |
+| `readings/{id}/{push}` | gateway (exists) | R (fallback) | same as `latest/{id}`, `ts` = when it was measured; dashboard loads only the last 2000. Readings stored in the gateway's flash during an outage (E4) are uploaded later with `buffered: true` (and `ts_unknown: true` if the time could not be known) |
 | `hourly/{id}/{YYYYMMDDHH}` | gateway (todo) | R | `{ts, ph, water_temp, tds, turbidity}` hourly averages – lets the chart show 7 days cheaply |
 | `forecast/{metric}` | AI (todo, M4) | R | `{updated, model, limit, reach_at, points: [{ts, v}, …]}` – `metric` is `tds`, `ph`, `water_temp` or `turbidity` |
 | `ai/status` | AI (todo, M4) | R | `{updated, anomaly: bool, summary?: string}` |
