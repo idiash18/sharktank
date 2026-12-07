@@ -72,6 +72,8 @@ static void handleReading(NodeReading &r) {
   } else {
     r.flags |= FLAG_TEMP_FAIL;
   }
+  applyCalibration(r);   // dashboard calibration: upload, history and alerts use it
+
   bool tempOk = !(r.flags & FLAG_TEMP_FAIL), phOk = !(r.flags & FLAG_PH_FAIL);
   bool turbOk = !(r.flags & FLAG_TURB_FAIL), tdsOk = !(r.flags & FLAG_TDS_FAIL);
 

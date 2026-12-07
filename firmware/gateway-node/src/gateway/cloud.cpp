@@ -268,8 +268,8 @@ static void runJob(CloudJob &j) {
 }
 
 void cloudTask(void *) {
-  uint32_t lastControl = 0, lastCommands = 0, lastSchedule = 0, lastLevels = 0;
-  bool levelsRead = false;   // read settings/levels right away at boot
+  uint32_t lastControl = 0, lastCommands = 0, lastSchedule = 0, lastLevels = 0, lastCalib = 0;
+  bool levelsRead = false, calibRead = false;   // read settings right away at boot
   for (;;) {
     if (cloudCameBack) {
       cloudCameBack = false;
@@ -294,5 +294,6 @@ void cloudTask(void *) {
     if (now - lastCommands >= COMMAND_POLL_MS)       { lastCommands = now; pollCommands(); }
     if (now - lastSchedule >= FEED_SCHEDULE_POLL_MS) { lastSchedule = now; checkFeedSchedule(); }
     if (!levelsRead || now - lastLevels >= LEVELS_POLL_MS) { levelsRead = true; lastLevels = now; pollLevels(); }
+    if (!calibRead || now - lastCalib >= CALIB_POLL_MS)   { calibRead = true;  lastCalib = now;  pollCalibration(); }
   }
 }

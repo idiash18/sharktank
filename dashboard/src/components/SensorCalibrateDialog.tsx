@@ -1,0 +1,221 @@
+"use client";
+
+import { useState } from "react";
+import {
+  phPoints,
+  resetCalibration,
+  savePhPoints,
+  setTdsK,
+  setTurbClearV,
+  type CalibrationSettings,
+  type CalSensor,
+  type NodeLatest,
+} from "@/lib/data";
+import { fmtNumber } from "@/lib/format";
+import { Button, Modal } from "./ui";
+
+// Calibrate pH / TDS / turbidity from the dashboard. Values go to settings/calibration;
+// the gateway reads them within ~10 s and uses them for everything it uploads.
+
+const PH_BUFFERS = [4.01, 6.86, 9.18];
+const PH_MAX_POINTS = 6; // same as PH_MAX_POINTS in the gateway
+const DEFAULT_CLEAR_V = 4.2; // DEF_TURB_CLEAR_V in the gateway
+
+const INFO: Record<CalSensor, { title: string; volt: "ph_v" | "tds_v" | "turb_v"; value: "ph" | "tds" | "turbidity"; ok: "ph_ok" | "tds_ok" | "turb_ok"; unit: string; decimals: number }> = {
+  ph: { title: "Calibrate pH", volt: "ph_v", value: "ph", ok: "ph_ok", unit: "", decimals: 2 },
+  tds: { title: "Calibrate TDS", volt: "tds_v", value: "tds", ok: "tds_ok", unit: "ppm", decimals: 0 },
+  turbidity: { title: "Calibrate turbidity", volt: "turb_v", value: "turbidity", ok: "turb_ok", unit: "NTU", decimals: 1 },
+};
+
+export default function SensorCalibrateDialog({ sensor, node, live, cal, onClose }: {
+  sensor: CalSensor;
+  node: NodeLatest | null;
+  live: boolean; // the sensor node is online
+  cal: CalibrationSettings | null;
+  onClose: () => void;
+}) {
+  const info = INFO[sensor];
+  const volt = node?.[info.volt];
+  const value = node?.[info.value];
+  const faulty = node?.[info.ok] === false;
+  const hasVolt = typeof volt === "number" && Number.isFinite(volt) && volt > 0.05 && volt < 5.5;
+  // Why the "Set" buttons are disabled, if they are
+  const blocked = !live
+    ? "The sensor node is offline – no live reading to calibrate with."
+    : faulty
+      ? "This sensor reports a fault (unplugged?) – fix it before calibrating."
+      : !hasVolt
+        ? "No valid voltage from this sensor yet."
+        : "";
+
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState("");
+  const [saved, setSaved] = useState("");
+  const [customPh, setCustomPh] = useState("");
+  const [refPpm, setRefPpm] = useState("");
+
+  async function run(fn: () => Promise<void>, msg: string) {
+    setBusy(true);
+    setError("");
+    setSaved("");
+    try {
+      await fn();
+      setSaved(msg);
+    } catch (e) {
+      setError(e instanceof Error ? e.message : String(e));
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  // ---- pH ----
+  const points = phPoints(cal).sort((a, b) => a.ph - b.ph);
+  function setPh(ph: number) {
+    if (!hasVolt || blocked) return setError(blocked);
+    if (!Number.isFinite(ph) || ph <= 0 || ph > 14) return setError("pH must be between 0 and 14.");
+    const others = points.filter((p) => Math.abs(p.ph - ph) >= 0.005); // replaces a point with the same pH
+    const clash = others.find((p) => Math.abs(p.v - volt!) < 0.001);
+    if (clash) return setError(`Same voltage as the pH ${clash.ph} point – rinse the probe and wait for the reading to settle.`);
+    if (others.length >= PH_MAX_POINTS) return setError(`At most ${PH_MAX_POINTS} points – delete one first.`);
+    run(() => savePhPoints([...others, { v: volt!, ph }]), `Saved ${volt!.toFixed(3)} V = pH ${ph}`);
+  }
+
+  // ---- TDS ----
+  const k = cal?.tds?.k ?? 1;
+  function setTds() {
+    if (blocked) return setError(blocked);
+    const ref = Number(refPpm);
+    if (!refPpm || !Number.isFinite(ref) || ref < 1 || ref > 2000) return setError("Reference must be 1–2000 ppm.");
+    if (typeof value !== "number" || value <= 0) return setError("TDS reads 0 – put the probe in the reference solution first.");
+    const uncal = value / k; // what the node reads before the current k
+    const newK = ref / uncal;
+    if (newK < 0.05 || newK > 20) return setError(`That needs a factor of ${newK.toFixed(2)} – check the probe and the reference.`);
+    run(() => setTdsK(newK), `Saved k = ${newK.toFixed(3)} (${uncal.toFixed(0)} → ${ref} ppm)`);
+  }
+
+  // ---- Turbidity ----
+  const clearV = cal?.turbidity?.clear_v;
+  function setClear() {
+    if (!hasVolt || blocked) return setError(blocked);
+    run(() => setTurbClearV(volt!), `Saved clear water = ${volt!.toFixed(3)} V`);
+  }
+
+  return (
+    <Modal open onClose={onClose} title={info.title} footer={<Button onClick={onClose}>Done</Button>}>
+      <dl className="grid grid-cols-[auto_1fr] gap-x-4 gap-y-1 rounded-lg bg-slate-50 p-3">
+        <dt className="text-slate-500">Raw voltage now</dt>
+        <dd className="font-semibold tabular-nums text-slate-900">{hasVolt ? `${volt!.toFixed(3)} V` : "–"}</dd>
+        <dt className="text-slate-500">Calibrated value</dt>
+        <dd className="font-semibold tabular-nums text-slate-900">
+          {fmtNumber(value, info.decimals)} {info.unit}
+        </dd>
+      </dl>
+      <p className="mt-1 text-xs text-slate-400">Updates with every reading (~5 s). A new calibration is used within ~10 s.</p>
+      {blocked && <p className="mt-2 text-amber-700">{blocked}</p>}
+
+      {sensor === "ph" && (
+        <>
+          <p className="mt-4">Put the probe in a buffer, wait until the voltage is steady, then press its pH.</p>
+          <div className="mt-2 flex flex-wrap gap-2">
+            {PH_BUFFERS.map((ph) => (
+              <Button key={ph} variant="primary" disabled={busy || !!blocked} onClick={() => setPh(ph)}>
+                Set as pH {ph}
+              </Button>
+            ))}
+          </div>
+          <form
+            className="mt-2 flex items-center gap-2"
+            onSubmit={(e) => {
+              e.preventDefault();
+              setPh(Number(customPh));
+            }}
+          >
+            <span className="text-slate-600">Set as pH</span>
+            <input
+              type="number"
+              step="0.01"
+              min={0}
+              max={14}
+              value={customPh}
+              onChange={(e) => setCustomPh(e.target.value)}
+              className="w-24 rounded-lg border border-slate-300 px-2.5 py-1.5 text-sm tabular-nums text-slate-900"
+            />
+            <Button type="submit" disabled={busy || !!blocked || !customPh}>Set</Button>
+          </form>
+          <p className="mt-4 text-xs font-semibold tracking-wider text-slate-500">SAVED POINTS</p>
+          {points.length === 0 ? (
+            <p className="mt-1 text-slate-400">None – using the default curve.</p>
+          ) : (
+            <ul className="mt-1 space-y-1">
+              {points.map((p) => (
+                <li key={p.ph} className="flex items-center justify-between rounded-lg bg-white px-3 py-1.5 ring-1 ring-slate-200">
+                  <span className="tabular-nums">pH {p.ph} = {p.v.toFixed(3)} V</span>
+                  <button
+                    type="button"
+                    disabled={busy}
+                    onClick={() => run(() => savePhPoints(points.filter((x) => x !== p)), `Deleted pH ${p.ph}`)}
+                    className="text-xs text-slate-400 hover:text-rose-600"
+                  >
+                    Delete
+                  </button>
+                </li>
+              ))}
+            </ul>
+          )}
+          {points.length === 1 && <p className="mt-1 text-xs text-slate-500">1 point: the default slope is shifted to match it.</p>}
+        </>
+      )}
+
+      {sensor === "tds" && (
+        <>
+          <p className="mt-4">
+            Put the probe in a solution of known TDS (or next to a TDS pen), then enter its reading. Current factor k = {k.toFixed(3)}.
+          </p>
+          <form
+            className="mt-2 flex items-center gap-2"
+            onSubmit={(e) => {
+              e.preventDefault();
+              setTds();
+            }}
+          >
+            <span className="text-slate-600">Reference reading (ppm)</span>
+            <input
+              type="number"
+              min={1}
+              max={2000}
+              value={refPpm}
+              onChange={(e) => setRefPpm(e.target.value)}
+              className="w-24 rounded-lg border border-slate-300 px-2.5 py-1.5 text-sm tabular-nums text-slate-900"
+            />
+            <Button type="submit" variant="primary" disabled={busy || !!blocked || !refPpm}>Set</Button>
+          </form>
+        </>
+      )}
+
+      {sensor === "turbidity" && (
+        <>
+          <p className="mt-4">
+            Put the probe in clear water, wait until the voltage is steady, then press the button. Clear water now:{" "}
+            {clearV !== undefined ? `${clearV.toFixed(3)} V (calibrated)` : `${DEFAULT_CLEAR_V} V (default)`}.
+          </p>
+          <Button className="mt-2" variant="primary" disabled={busy || !!blocked} onClick={setClear}>
+            Set as clear water (0 NTU)
+          </Button>
+        </>
+      )}
+
+      <div className="mt-4 border-t border-slate-100 pt-3">
+        <Button
+          variant="ghost"
+          className="-ml-3"
+          disabled={busy}
+          onClick={() => run(() => resetCalibration(sensor), "Back to the default curve")}
+        >
+          Reset to default
+        </Button>
+      </div>
+      {error && <p className="mt-2 text-rose-600">{error}</p>}
+      {saved && <p className="mt-2 text-emerald-700">✓ {saved}</p>}
+    </Modal>
+  );
+}

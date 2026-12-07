@@ -116,3 +116,7 @@ void        controlTask(void *);
 // ---------- node_rx.cpp: readings from sensor nodes ----------
 bool nodeRxBegin();   // start ESP-NOW; false = failed
 void rxTask(void *);
+
+// ---------- calibration.cpp: pH / TDS / turbidity calibration from the dashboard ----------
+void pollCalibration();                  // cloudTask: read settings/calibration
+void applyCalibration(NodeReading &r);   // rxTask: calibrate one reading (faulty sensors left alone)

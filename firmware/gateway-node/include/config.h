@@ -57,6 +57,7 @@ constexpr long AQUARIUM_EMPTY_MM = 300;
 constexpr long AQUARIUM_FULL_MM  = 0;
 constexpr int  AQUARIUM_LOW_PCT  = 60;    // = AQUARIUM_LOW_PCT in dashboard config.ts
 constexpr uint32_t LEVELS_POLL_MS = 10000;   // read settings/levels this often
+constexpr uint32_t CALIB_POLL_MS  = 10000;   // read settings/calibration (pH, TDS, turbidity) this often
 constexpr int  LEVEL_HYST_PCT    = 10;    // must rise this far above "low" before "back to normal"
 constexpr uint8_t  LEVEL_CONFIRM       = 5;      // readings in a row (~1 s apart) before a low alert
 constexpr uint32_t PING_GAP_MS         = 30;     // between pings (food and water take turns)
