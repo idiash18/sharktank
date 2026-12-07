@@ -35,6 +35,7 @@
 //  How the tasks talk to each other:
 //   onRecv (Wi-Fi task)  -- rxQueue      (NodeReading, 16) -->  rxTask
 //   rx/sensor/control    -- cloudQueue   (CloudJob*,   32) -->  cloudTask  (fire and forget)
+//   controlTask          -- urgentQueue  (CloudJob*,   16) -->  cloudTask  (pump/feeder state, sent before cloudQueue)
 //   cloudTask            -- actuatorQueue(ActuatorCmd,  8) -->  controlTask (switches, feed)
 //   sensorTask -> rxTask : water temperature, shared variables guarded by tempMutex
 //   onEcho ISR (E2)      -- task notification -->            sensorTask  (HC-SR04 echo timed by interrupt)
@@ -53,7 +54,8 @@ const BaseType_t APP_CORE = 1;
 const UBaseType_t PRIO_CONTROL = 4, PRIO_RX = 3, PRIO_SENSOR = 2, PRIO_CLOUD = 1;
 
 QueueHandle_t     rxQueue;        // NodeReading   : ESP-NOW callback -> rxTask
-QueueHandle_t     cloudQueue;     // CloudJob*     : any task -> cloudTask
+QueueHandle_t     cloudQueue;     // CloudJob*     : any task -> cloudTask (readings, heartbeat, alerts)
+QueueHandle_t     urgentQueue;    // CloudJob*     : controlTask -> cloudTask (pump/feeder state, sent first)
 QueueHandle_t     actuatorQueue;  // ActuatorCmd   : cloudTask -> controlTask
 SemaphoreHandle_t tempMutex;      // guards waterTempC + waterTempAt
 TaskHandle_t      hControl, hRx, hSensor, hCloud;
@@ -115,21 +117,38 @@ bool ensureToken() {
 
 // method: "GET" reads, "PUT" overwrites the path, "POST" adds a child with a push id,
 // "PATCH" updates some children, "DELETE" removes. If `response` is given, the reply body is stored in it.
-int firebaseSend(const char *method, const String &path, const String &json, String *response = nullptr) {
-  WiFiClientSecure client;
-  client.setCACert(ROOT_CA_PEM);   // verify the server certificate against ROOT_CA_PEM
-  HTTPClient http;
-  http.begin(client, String(FB_DB_URL) + "/" + path + ".json?auth=" + idToken);
-  http.addHeader("Content-Type", "application/json");
-  int code = http.sendRequest(method, json);
-  if (code == 401 && firebaseLogin()) {   // token expired early -> login again and retry once
-    http.end();
-    http.begin(client, String(FB_DB_URL) + "/" + path + ".json?auth=" + idToken);
-    http.addHeader("Content-Type", "application/json");
-    code = http.sendRequest(method, json);
+//
+// Keep-alive: the TLS connection to the database is kept open between requests (cloudTask
+// only), so only the first request pays for the TLS handshake (~1 s with certificate checks);
+// later ones take ~0.1-0.2 s. If the server closed the idle connection, the request fails
+// with a negative code: drop the connection and try once more on a fresh one.
+WiFiClientSecure fbClient;
+HTTPClient       fbHttp;
+bool             fbClientReady = false;
+
+int firebaseRequest(const char *method, const String &path, const String &json, String *response) {
+  fbHttp.begin(fbClient, String(FB_DB_URL) + "/" + path + ".json?auth=" + idToken);
+  fbHttp.addHeader("Content-Type", "application/json");
+  int code = fbHttp.sendRequest(method, json);
+  if (code > 0) {
+    String body = fbHttp.getString();   // always read the whole reply, so the next request starts clean
+    if (response && code == 200) *response = body;
   }
-  if (response && code == 200) *response = http.getString();
-  http.end();
+  fbHttp.end();                         // keeps the connection open (keep-alive) when the server allows it
+  if (code < 0) fbClient.stop();        // broken connection: next request opens a new one
+  return code;
+}
+
+int firebaseSend(const char *method, const String &path, const String &json, String *response = nullptr) {
+  if (!fbClientReady) {
+    fbClient.setCACert(ROOT_CA_PEM);   // verify the server certificate against ROOT_CA_PEM
+    fbHttp.setReuse(true);
+    fbClientReady = true;
+  }
+  int code = firebaseRequest(method, path, json, response);
+  if (code < 0) code = firebaseRequest(method, path, json, response);   // stale keep-alive -> retry once
+  if (code == 401 && firebaseLogin())                                   // token expired early -> login, retry once
+    code = firebaseRequest(method, path, json, response);
   return code;
 }
 
@@ -147,22 +166,26 @@ struct CloudJob {
 };
 
 // Never blocks: if the queue is full the job is dropped and counted (shown in the RTOS stats).
-void enqueueJob(CloudJob *j) {
-  if (xQueueSend(cloudQueue, &j, 0) != pdTRUE) {
+// urgent = pump/feeder state the user is waiting to see on the dashboard: it goes to
+// urgentQueue, which cloudTask always empties before cloudQueue (readings, heartbeat,
+// alerts). A separate FIFO queue (not xQueueSendToFront) keeps urgent jobs in order,
+// so "on" then "off" can never arrive at Firebase as "off" then "on".
+void enqueueJob(CloudJob *j, bool urgent = false) {
+  if (xQueueSend(urgent ? urgentQueue : cloudQueue, &j, 0) != pdTRUE) {
     delete j;
     jobsDropped++;
   }
 }
 
 // Queue a Firebase write. `doc` gets a server timestamp first.
-void cloudWrite(const char *method, const String &path, JsonDocument &doc) {
+void cloudWrite(const char *method, const String &path, JsonDocument &doc, bool urgent = false) {
   doc["ts"][".sv"] = "timestamp";   // Firebase fills in server time
   CloudJob *j = new CloudJob();
   j->kind = CloudJob::HTTP;
   j->method = method;
   j->path = path;
   serializeJson(doc, j->body);
-  enqueueJob(j);
+  enqueueJob(j, urgent);
 }
 
 // ---------- Alerts -> Firebase alerts/ + Discord ----------
@@ -646,7 +669,7 @@ void reportPump(Pump &p, const char *note) {
   JsonDocument doc;
   doc["on"] = p.on;
   if (note) doc["note"] = note;
-  cloudWrite("PUT", String("devices/") + p.id, doc);
+  cloudWrite("PUT", String("devices/") + p.id, doc, true);
 }
 
 // Write control/{id}.on = false so the dashboard switch goes off and the pump
@@ -655,7 +678,7 @@ void queueClearControl(Pump &p) {
   JsonDocument doc;
   doc["on"] = false;
   doc["by"] = "gateway";
-  cloudWrite("PUT", String("control/") + p.id, doc);
+  cloudWrite("PUT", String("control/") + p.id, doc, true);
 }
 
 void setPump(Pump &p, bool on, const char *note = nullptr) {
@@ -759,7 +782,7 @@ void reportFeeder(bool on, const char *note = nullptr) {
   JsonDocument doc;
   doc["on"] = on;
   if (note) doc["note"] = note;
-  cloudWrite("PUT", "devices/feeder", doc);
+  cloudWrite("PUT", "devices/feeder", doc, true);
 }
 
 void feed(int portions, const char *by) {
@@ -1083,8 +1106,10 @@ void cloudTask(void *) {
   uint32_t lastControl = 0, lastCommands = 0, lastSchedule = 0;
   for (;;) {
     CloudJob *j;
-    // Wait at most 100 ms for a job, so the polls below still run on schedule
-    if (xQueueReceive(cloudQueue, &j, pdMS_TO_TICKS(100)) == pdTRUE) {
+    // Urgent jobs (pump/feeder state) first; otherwise wait at most 100 ms for a normal
+    // job, so the polls below still run on schedule
+    if (xQueueReceive(urgentQueue, &j, 0) == pdTRUE ||
+        xQueueReceive(cloudQueue, &j, pdMS_TO_TICKS(100)) == pdTRUE) {
       if (ensureToken()) {   // offline: the job is dropped (as before); E4 store-and-forward would keep it
         if (j->kind == CloudJob::ALERT) {
           sendAlert(*j);
@@ -1129,9 +1154,10 @@ void setup() {
 
   rxQueue       = xQueueCreate(16, sizeof(NodeReading));
   cloudQueue    = xQueueCreate(32, sizeof(CloudJob *));
+  urgentQueue   = xQueueCreate(16, sizeof(CloudJob *));
   actuatorQueue = xQueueCreate(8,  sizeof(ActuatorCmd));
   tempMutex     = xSemaphoreCreateMutex();
-  if (!rxQueue || !cloudQueue || !actuatorQueue || !tempMutex) {
+  if (!rxQueue || !cloudQueue || !urgentQueue || !actuatorQueue || !tempMutex) {
     Serial.println("RTOS objects could not be created - restarting...");
     delay(1000);
     ESP.restart();
@@ -1183,11 +1209,12 @@ void loop() {
   vTaskDelay(pdMS_TO_TICKS(30000));
   // On ESP32 the high-water mark is in bytes: the least free stack each task has ever had
   Serial.printf(" RTOS     : free heap %lu B (min %lu) | stack free B: control %u rx %u sensor %u cloud %u | "
-                "cloudQ %u/32 rxQ %u/16 | dropped jobs %lu readings %lu | echo ISR %lu\n",
+                "cloudQ %u/32 urgentQ %u/16 rxQ %u/16 | dropped jobs %lu readings %lu | echo ISR %lu\n",
                 (unsigned long)ESP.getFreeHeap(), (unsigned long)ESP.getMinFreeHeap(),
                 (unsigned)uxTaskGetStackHighWaterMark(hControl), (unsigned)uxTaskGetStackHighWaterMark(hRx),
                 (unsigned)uxTaskGetStackHighWaterMark(hSensor),  (unsigned)uxTaskGetStackHighWaterMark(hCloud),
-                (unsigned)uxQueueMessagesWaiting(cloudQueue), (unsigned)uxQueueMessagesWaiting(rxQueue),
+                (unsigned)uxQueueMessagesWaiting(cloudQueue), (unsigned)uxQueueMessagesWaiting(urgentQueue),
+                (unsigned)uxQueueMessagesWaiting(rxQueue),
                 (unsigned long)jobsDropped.load(), (unsigned long)readingsDropped.load(),
                 (unsigned long)echoIsrCount);
 }
