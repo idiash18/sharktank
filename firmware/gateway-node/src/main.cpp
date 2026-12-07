@@ -9,15 +9,55 @@
 #include <OneWire.h>
 #include <DallasTemperature.h>
 #include <sys/time.h>
+#include <atomic>
+#include <vector>
 #include "message.h"
 #include "secrets.h"  // WIFI_SSID, WIFI_PASS, FB_API_KEY, FB_DB_URL, FB_EMAIL, FB_PASSWORD
+
+// ======================= FreeRTOS design (E1) =======================
+//
+//  Task         Prio  Stack   What it owns / does
+//  controlTask   4    4096    relays + feeder servo; e-stop, pump max-run time, Firebase failsafe
+//  rxTask        3    6144    readings from sensor nodes (rxQueue): packet stats, alerts, uploads
+//  sensorTask    2    4096    gateway sensors: DS18B20 + 2x HC-SR04, level alerts, heartbeat
+//  cloudTask     1    12288   the ONLY task that uses HTTPS: Firebase REST + Discord
+//  loopTask      1    (8192)  Arduino loop(): prints stack/heap/queue stats every 30 s
+//
+//  Why these priorities (all tasks run on core 1; core 0 runs the Wi-Fi stack):
+//   4 control : safety. A pump must stop on time even while a slow HTTPS call is running.
+//   3 rx      : node data arrives every 5 s; the 16-slot rxQueue must not overflow.
+//   2 sensor  : gateway sensors are slow (750 ms DS18B20 conversion, 10 s level period),
+//               so a short delay costs nothing.
+//   1 cloud   : each HTTPS request blocks for 0.3-5 s (TLS handshake, timeouts). At the
+//               lowest priority every other task can preempt it.
+//
+//  How the tasks talk to each other:
+//   onRecv (Wi-Fi task)  -- rxQueue      (NodeReading, 16) -->  rxTask
+//   rx/sensor/control    -- cloudQueue   (CloudJob*,   32) -->  cloudTask  (fire and forget)
+//   cloudTask            -- actuatorQueue(ActuatorCmd,  8) -->  controlTask (switches, feed)
+//   sensorTask -> rxTask : water temperature, shared variables guarded by tempMutex
+//
+//  Only cloudTask touches Wi-Fi/HTTP and the Firebase token, so those need no lock;
+//  only controlTask touches the relays, the servo and the e-stop state.
+// ====================================================================
 
 const uint8_t ESPNOW_CHANNEL = 1;          // only used if Wi-Fi does not connect
 const uint32_t NO_DATA_WARN_MS = 15000;
 const uint32_t NODE_OFFLINE_MS = 30000;    // Discord alert after this long without data (= dashboard ONLINE_WINDOW_MS)
 const uint32_t GATEWAY_STATUS_MS = 10000;  // heartbeat to latest/gateway (dashboard online window is 30 s)
 
-QueueHandle_t rxQueue;
+// ---------- RTOS objects ----------
+const BaseType_t APP_CORE = 1;
+const UBaseType_t PRIO_CONTROL = 4, PRIO_RX = 3, PRIO_SENSOR = 2, PRIO_CLOUD = 1;
+
+QueueHandle_t     rxQueue;        // NodeReading   : ESP-NOW callback -> rxTask
+QueueHandle_t     cloudQueue;     // CloudJob*     : any task -> cloudTask
+QueueHandle_t     actuatorQueue;  // ActuatorCmd   : cloudTask -> controlTask
+SemaphoreHandle_t tempMutex;      // guards waterTempC + waterTempAt
+TaskHandle_t      hControl, hRx, hSensor, hCloud;
+
+std::atomic<uint32_t> jobsDropped{0};     // cloud jobs dropped because cloudQueue was full
+std::atomic<uint32_t> readingsDropped{0}; // ESP-NOW readings dropped because rxQueue was full
 
 struct NodeStats {
   bool     seen = false;
@@ -26,11 +66,9 @@ struct NodeStats {
   uint32_t received = 0;
   uint32_t lost = 0;
 };
-NodeStats stats[8];
+NodeStats stats[8];   // rxTask only
 
-uint32_t lastRxMs = 0;
-
-// ---------- Firebase (Realtime Database REST API) ----------
+// ---------- Firebase (Realtime Database REST API) - cloudTask only ----------
 String   idToken;
 uint32_t tokenAt = 0;
 const uint32_t TOKEN_LIFETIME_MS = 50UL * 60 * 1000;   // Firebase tokens last 60 min; renew at 50
@@ -73,8 +111,8 @@ bool ensureToken() {
   return true;
 }
 
-// method: "GET" reads, "PUT" overwrites the path, "POST" adds a child with a push id, "DELETE" removes
-// If `response` is given, the reply body is stored in it.
+// method: "GET" reads, "PUT" overwrites the path, "POST" adds a child with a push id,
+// "PATCH" updates some children, "DELETE" removes. If `response` is given, the reply body is stored in it.
 int firebaseSend(const char *method, const String &path, const String &json, String *response = nullptr) {
   WiFiClientSecure client;
   client.setInsecure();
@@ -93,19 +131,36 @@ int firebaseSend(const char *method, const String &path, const String &json, Str
   return code;
 }
 
-void upload(const char *id, JsonDocument &doc) {
-  if (WiFi.status() != WL_CONNECTED) { Serial.println(" Firebase : skipped (no Wi-Fi)"); return; }
-  if (idToken.isEmpty() || millis() - tokenAt > TOKEN_LIFETIME_MS) {
-    if (!firebaseLogin()) return;
+// ---------- Cloud jobs: how the other tasks ask cloudTask to talk to the Internet ----------
+// Extra name/value boxes under an alert (Discord only; the dashboard gets just the title)
+struct AlertField { const char *name; String value; };
+
+// A job is created with `new` by the sending task; the pointer goes through cloudQueue
+// and cloudTask deletes it after running it (ownership moves with the pointer).
+struct CloudJob {
+  enum Kind : uint8_t { HTTP, ALERT } kind;
+  String method, path, body;          // HTTP: one Firebase request
+  String type, level, title;          // ALERT: Firebase alerts/ + Discord
+  std::vector<AlertField> fields;
+};
+
+// Never blocks: if the queue is full the job is dropped and counted (shown in the RTOS stats).
+void enqueueJob(CloudJob *j) {
+  if (xQueueSend(cloudQueue, &j, 0) != pdTRUE) {
+    delete j;
+    jobsDropped++;
   }
+}
 
+// Queue a Firebase write. `doc` gets a server timestamp first.
+void cloudWrite(const char *method, const String &path, JsonDocument &doc) {
   doc["ts"][".sv"] = "timestamp";   // Firebase fills in server time
-  String json;
-  serializeJson(doc, json);
-
-  int c1 = firebaseSend("PUT", String("latest/") + id, json);
-  int c2 = firebaseSend("POST", String("readings/") + id, json);
-  Serial.printf(" Firebase : latest=%s  history=%s\n", httpText(c1).c_str(), httpText(c2).c_str());
+  CloudJob *j = new CloudJob();
+  j->kind = CloudJob::HTTP;
+  j->method = method;
+  j->path = path;
+  serializeJson(doc, j->body);
+  enqueueJob(j);
 }
 
 // ---------- Alerts -> Firebase alerts/ + Discord ----------
@@ -117,9 +172,6 @@ void upload(const char *id, JsonDocument &doc) {
 
 const char *DASHBOARD_URL       = "https://shark-tank-83aaf.web.app";
 const bool  DISCORD_PING_ON_CRIT = false;   // true = critical alerts also ping @here
-
-// Extra name/value boxes under an alert (Discord only; the dashboard gets just the title)
-struct AlertField { const char *name; String value; };
 
 // Category line at the top of the card (same ids as ALERT_TYPES in dashboard/src/lib/config.ts)
 const char *alertCategory(const char *type) {
@@ -160,7 +212,7 @@ String uptimeText() {
 //   ┃ SharkTank Gateway • up 2h 05m • today at 14:32
 // The side bar is red / amber / green by level.
 bool sendDiscord(const char *type, const char *level, const String &title,
-                 std::initializer_list<AlertField> fields) {
+                 const std::vector<AlertField> &fields) {
   if (strlen(DISCORD_WEBHOOK_URL) == 0 || WiFi.status() != WL_CONNECTED) return false;
   WiFiClientSecure client;
   client.setInsecure();
@@ -218,16 +270,27 @@ bool discordEnabled(const char *type) {
   return body != "false";
 }
 
+// Called from any task: prints now, the cloud part runs later in cloudTask.
 void raiseAlert(const char *type, const char *level, const String &title,
                 std::initializer_list<AlertField> fields = {}) {
   Serial.printf(" ALERT    : [%s] %s\n", level, title.c_str());
-  if (!ensureToken()) return;   // offline: the alert is lost (it is also in the serial log)
-  bool sent = discordEnabled(type) && sendDiscord(type, level, title, fields);
+  CloudJob *j = new CloudJob();
+  j->kind = CloudJob::ALERT;
+  j->type = type;
+  j->level = level;
+  j->title = title;
+  j->fields.assign(fields.begin(), fields.end());
+  enqueueJob(j);
+}
+
+// cloudTask: send one alert (token already checked)
+void sendAlert(const CloudJob &j) {
+  bool sent = discordEnabled(j.type.c_str()) && sendDiscord(j.type.c_str(), j.level.c_str(), j.title, j.fields);
 
   JsonDocument doc;
-  doc["title"]   = title;
-  doc["level"]   = level;
-  doc["type"]    = type;
+  doc["title"]   = j.title;
+  doc["level"]   = j.level;
+  doc["type"]    = j.type;
   doc["discord"] = sent;
   doc["ts"][".sv"] = "timestamp";
   String json;
@@ -268,9 +331,10 @@ bool outOfRange(const Range &r, float v, bool alertOn) {
   return v < lo || v > r.hi - m;
 }
 
-Watch phWatch, tdsWatch, turbWatch, tempWatch; // value out of range
-Watch phFault, tdsFault, turbFault, tempFault; // sensor flag set
-Watch nodeOffline, foodLow, aquariumLow;
+Watch phWatch, tdsWatch, turbWatch, tempWatch; // value out of range   (rxTask)
+Watch phFault, tdsFault, turbFault, tempFault; // sensor flag set      (rxTask)
+Watch nodeOffline;                             //                      (rxTask)
+Watch foodLow, aquariumLow;                    //                      (sensorTask)
 
 void checkRange(const Range &r, Watch &w, bool ok, float v) {
   if (!ok) return;   // a dead sensor is reported by checkFault instead
@@ -290,38 +354,31 @@ void checkFault(const char *name, Watch &w, bool ok) {
   if (e < 0) raiseAlert("sensor_fault", "info", String(name) + " sensor is working again");
 }
 
-// ---------- Water temperature (DS18B20 on the gateway) ----------
+// ---------- Water temperature (DS18B20 on the gateway) - sensorTask ----------
 // DATA (yellow) -> D4, with a 4.7k resistor from DATA to 3V3; red -> 3V3, black -> GND.
 // The sensor node has no temp probe, so its readings arrive with FLAG_TEMP_FAIL; the
 // gateway fills in this value before uploading them (see handleReading).
 const int PIN_WATER_TEMP = 4;           // D4
 const uint32_t TEMP_STALE_MS = 30000;   // a value older than this is not used
+const uint32_t TEMP_CONVERT_MS = 800;   // 12-bit conversion takes 750 ms
 OneWire oneWire(PIN_WATER_TEMP);
 DallasTemperature tempSensor(&oneWire);
-float    waterTempC = NAN;
+float    waterTempC = NAN;   // guarded by tempMutex: written by sensorTask, read by rxTask
 uint32_t waterTempAt = 0;
-bool     tempRequested = false;
-uint32_t tempRequestedAt = 0;
 
 void setupWaterTemp() {
   pinMode(PIN_WATER_TEMP, INPUT_PULLUP);
   tempSensor.begin();
-  tempSensor.setWaitForConversion(false);   // don't block the loop for ~750 ms per reading
+  tempSensor.setWaitForConversion(false);   // requestTemperatures() returns at once; the task sleeps instead
   int n = tempSensor.getDeviceCount();
   Serial.printf(" WaterTemp: %d DS18B20 on D%d%s\n", n, PIN_WATER_TEMP,
                 n == 0 ? "  <-- not found: check DATA->D4, 4.7k to 3V3, red->3V3" : "");
 }
 
-// Call often: starts a conversion, and picks the result up ~800 ms later
-void pollWaterTemp() {
-  if (!tempRequested) {
-    tempSensor.requestTemperatures();
-    tempRequested = true;
-    tempRequestedAt = millis();
-    return;
-  }
-  if (millis() - tempRequestedAt < 800) return;
-  tempRequested = false;
+// sensorTask: one reading. Starts a conversion and sleeps (other tasks run) until it's done.
+void readWaterTemp() {
+  tempSensor.requestTemperatures();
+  vTaskDelay(pdMS_TO_TICKS(TEMP_CONVERT_MS));
 
   float t = tempSensor.getTempCByIndex(0);
   if (t == DEVICE_DISCONNECTED_C || t == 85.0) {   // -127 = no sensor, 85 = power-on value
@@ -332,11 +389,20 @@ void pollWaterTemp() {
     }
     return;
   }
+  xSemaphoreTake(tempMutex, portMAX_DELAY);   // value + time change together
   waterTempC = t;
   waterTempAt = millis();
+  xSemaphoreGive(tempMutex);
 }
 
-bool waterTempValid() { return waterTempAt != 0 && millis() - waterTempAt < TEMP_STALE_MS; }
+// rxTask: latest water temperature, false if there is none or it is stale
+bool getWaterTemp(float &t) {
+  xSemaphoreTake(tempMutex, portMAX_DELAY);
+  bool ok = waterTempAt != 0 && millis() - waterTempAt < TEMP_STALE_MS;
+  t = waterTempC;
+  xSemaphoreGive(tempMutex);
+  return ok;
+}
 
 // Same DFRobot formula as the sensor node, so TDS can be re-compensated with the real temp
 float voltageToTDS(float voltage, float tempC) {
@@ -345,7 +411,7 @@ float voltageToTDS(float voltage, float tempC) {
   return tds < 0 ? 0 : tds;
 }
 
-// ---------- Ultrasonic level sensors (HC-SR04) ----------
+// ---------- Ultrasonic level sensors (HC-SR04) - sensorTask ----------
 // VCC -> VIN (5 V), GND -> GND. Each Echo goes through a divider (5 V -> 3.3 V):
 //   Echo --[10k]--+-- GPIO --[20k]-- GND
 // Test them on their own with: pio run -e ultrasonic_test -t upload -t monitor
@@ -384,7 +450,7 @@ long sonarReadMm(const Sonar &s) {
   for (int i = 0; i < 3; i++) {
     long mm = sonarPingMm(s);
     if (mm > 0) v[got++] = mm;
-    delay(60);
+    vTaskDelay(pdMS_TO_TICKS(60));
   }
   if (got == 0) return -1;
   for (int i = 0; i < got; i++)
@@ -406,9 +472,8 @@ const long AQUARIUM_EMPTY_MM = 300;   // TODO: put the measured value here
 const long AQUARIUM_FULL_MM  = 0;
 const int  AQUARIUM_LOW_PCT  = 60;
 
-long foodMm  = -1;   // last readings, -1 = no echo
+long foodMm  = -1;   // last readings, -1 = no echo (sensorTask only)
 long waterMm = -1;
-
 
 // Height of the contents above the empty level (mm)
 long levelAboveEmpty(long distMm, long emptyMm) { return max(0L, emptyMm - distMm); }
@@ -449,10 +514,6 @@ void readLevels() {
 
 // Heartbeat: the dashboard shows "Gateway online" only while latest/gateway.ts is < 30 s old
 void uploadGatewayStatus() {
-  if (WiFi.status() != WL_CONNECTED) return;
-  if (idToken.isEmpty() || millis() - tokenAt > TOKEN_LIFETIME_MS) {
-    if (!firebaseLogin()) return;
-  }
   JsonDocument doc;
   doc["node"] = "gateway";
   doc["rssi"] = WiFi.RSSI();
@@ -467,27 +528,25 @@ void uploadGatewayStatus() {
     doc["food_mm"]       = foodMm;
     doc["food_level_mm"] = levelAboveEmpty(foodMm, FOOD_EMPTY_MM);
   }
-  doc["ts"][".sv"] = "timestamp";
-  String json;
-  serializeJson(doc, json);
-
-  int code = firebaseSend("PUT", "latest/gateway", json);
-  if (code != 200) Serial.printf(" Firebase : gateway status failed (%s)\n", httpText(code).c_str());
+  cloudWrite("PUT", "latest/gateway", doc);
 
   // tanks/food %: PATCH so tanks/fresh and tanks/waste are left alone.
   // Without a full level, write null to remove an old % instead of leaving it stale.
   if (foodMm > 0) {
+    CloudJob *j = new CloudJob();
+    j->kind = CloudJob::HTTP;
+    j->method = "PATCH";
+    j->path = "tanks";
     JsonDocument t;
     int pct = foodPercent(foodMm);
     if (pct >= 0) t["food"] = pct;
     else          t["food"] = nullptr;
-    String tj;
-    serializeJson(t, tj);
-    firebaseSend("PATCH", "tanks", tj);
+    serializeJson(t, j->body);
+    enqueueJob(j);
   }
 }
 
-// ---------- Pumps (relays) + emergency stop ----------
+// ---------- Pumps (relays) + emergency stop - controlTask ----------
 // Dashboard switch   -> writes control/{drain|refill} = {on, by, ts}
 // Dashboard E-stop   -> writes control/estop = {on, by, ts} and pushes commands/{estop|resume}
 // Gateway reports    -> devices/{drain|refill} = {on, note?, ts}  (dashboard shows this)
@@ -495,8 +554,9 @@ const int  PIN_DRAIN  = 32;          // D32 -> relay IN1 (drain pump)
 const int  PIN_REFILL = 33;          // D33 -> relay IN2 (refill pump)
 const bool RELAY_ACTIVE_LOW = false; // BA053 12V 2-ch module, jumper set to HIGH: IN = HIGH (3.3V) -> relay ON
 
-const uint32_t CONTROL_POLL_MS  = 1500;          // how often to read control/ from Firebase
-const uint32_t COMMAND_POLL_MS  = 5000;          // how often to read commands/
+const uint32_t CONTROL_POLL_MS  = 1500;          // how often cloudTask reads control/ from Firebase
+const uint32_t COMMAND_POLL_MS  = 5000;          // how often cloudTask reads commands/
+const uint32_t SAFETY_CHECK_MS  = 200;           // controlTask checks the timers at least this often
 const uint32_t PUMP_MAX_RUN_MS  = 5UL * 60 * 1000;  // safety: a pump never runs longer than this in one go
 const uint32_t FAILSAFE_MS      = 30000;         // safety: pumps off if Firebase can't be reached this long
 
@@ -506,14 +566,24 @@ struct Pump {
   int pin;
   bool on;
   uint32_t onSince;
-  bool clearControl;   // gateway turned it off by itself -> also set control/{id}.on = false
+  bool clearPending;   // gateway turned it off by itself; keep control/{id}.on = false until the dashboard shows it off
 };
 Pump pumps[] = {
   {"drain",  "Drain pump",  PIN_DRAIN,  false, 0, false},
   {"refill", "Refill pump", PIN_REFILL, false, 0, false},
 };
-bool estopOn = false;
-uint32_t lastControlOk = 0;
+const int NUM_PUMPS = sizeof(pumps) / sizeof(pumps[0]);
+bool estopOn = false;          // controlTask only
+uint32_t lastControlOk = 0;    // controlTask only: when the last control/ snapshot arrived
+
+// cloudTask -> controlTask
+struct ActuatorCmd {
+  enum Kind : uint8_t { CONTROL, FEED } kind;
+  bool    estop;             // CONTROL: control/estop.on
+  bool    want[NUM_PUMPS];   // CONTROL: control/{pump}.on, same order as pumps[]
+  uint8_t portions;          // FEED
+  char    by[24];            // who pressed it (e-stop / feed)
+};
 
 void writeRelay(int pin, bool on) {
   digitalWrite(pin, (on != RELAY_ACTIVE_LOW) ? HIGH : LOW);
@@ -528,27 +598,19 @@ void setupPumps() {
 }
 
 void reportPump(Pump &p, const char *note) {
-  if (!ensureToken()) return;
   JsonDocument doc;
   doc["on"] = p.on;
   if (note) doc["note"] = note;
-  doc["ts"][".sv"] = "timestamp";
-  String json;
-  serializeJson(doc, json);
-  firebaseSend("PUT", String("devices/") + p.id, json);
+  cloudWrite("PUT", String("devices/") + p.id, doc);
 }
 
 // Write control/{id}.on = false so the dashboard switch goes off and the pump
-// does not start again by itself (after e-stop, timeout or failsafe).
-bool clearControl(Pump &p) {
-  if (!ensureToken()) return false;
+// does not start again by itself (after e-stop, timeout, failsafe or reboot).
+void queueClearControl(Pump &p) {
   JsonDocument doc;
   doc["on"] = false;
   doc["by"] = "gateway";
-  doc["ts"][".sv"] = "timestamp";
-  String json;
-  serializeJson(doc, json);
-  return firebaseSend("PUT", String("control/") + p.id, json) == 200;
+  cloudWrite("PUT", String("control/") + p.id, doc);
 }
 
 void setPump(Pump &p, bool on, const char *note = nullptr) {
@@ -563,25 +625,18 @@ void setPump(Pump &p, bool on, const char *note = nullptr) {
 // Turn a pump off because of a safety rule (not because the dashboard asked)
 void forceOff(Pump &p, const char *note) {
   setPump(p, false, note);
-  p.clearControl = !clearControl(p);   // if offline, pollControl() retries later
+  p.clearPending = true;
+  queueClearControl(p);
 }
 
-void pollControl() {
-  if (!ensureToken()) return;
-  String body;
-  int code = firebaseSend("GET", "control", "", &body);
-  if (code != 200) return;
+// A fresh control/ snapshot from Firebase (sent by cloudTask)
+void applyControl(const ActuatorCmd &c) {
   lastControlOk = millis();
 
-  JsonDocument doc;
-  if (deserializeJson(doc, body)) return;   // "null" when nothing has been written yet -> doc stays empty
-
-  bool estopNow = doc["estop"]["on"] | false;
-  if (estopNow != estopOn) {
-    estopOn = estopNow;
+  if (c.estop != estopOn) {
+    estopOn = c.estop;
     if (estopOn) {
-      const char *by = doc["estop"]["by"] | "?";
-      Serial.printf(" E-STOP   : ON (by %s) - all pumps off\n", by);
+      Serial.printf(" E-STOP   : ON (by %s) - all pumps off\n", c.by);
       for (auto &p : pumps) forceOff(p, "Stopped by emergency stop");
     } else {
       Serial.println(" E-STOP   : released - pumps stay off until switched on again");
@@ -590,14 +645,33 @@ void pollControl() {
   }
   if (estopOn) return;   // ignore every switch while the e-stop is on
 
-  for (auto &p : pumps) {
-    if (p.clearControl) { p.clearControl = !clearControl(p); continue; }
-    bool want = doc[p.id]["on"] | false;
-    setPump(p, want);
+  for (int i = 0; i < NUM_PUMPS; i++) {
+    Pump &p = pumps[i];
+    if (p.clearPending) {
+      if (!c.want[i]) p.clearPending = false;   // the dashboard switch is off now
+      else queueClearControl(p);                // still on (write lost / not done yet): write it again
+      continue;
+    }
+    setPump(p, c.want[i]);
   }
 }
 
-// ---------- Feeder (SG90 360 deg servo) ----------
+void checkPumpSafety() {
+  for (auto &p : pumps) {
+    if (!p.on) continue;
+    if (millis() - p.onSince > PUMP_MAX_RUN_MS) {
+      Serial.printf(" SAFETY   : %s ran %lu min - turning off\n", p.name, (unsigned long)(PUMP_MAX_RUN_MS / 60000));
+      forceOff(p, "Stopped: max run time reached");
+    } else if (millis() - lastControlOk > FAILSAFE_MS) {
+      Serial.printf(" SAFETY   : no contact with Firebase for %lu s - %s off\n",
+                    (unsigned long)(FAILSAFE_MS / 1000), p.name);
+      setPump(p, false);
+      p.clearPending = true;   // switch the dashboard off once we're back online
+    }
+  }
+}
+
+// ---------- Feeder (SG90 360 deg servo) - controlTask ----------
 // Signal (orange) -> D26, red -> VIN (5 V), brown -> GND.
 // A 360 servo can't go to an angle: write() sets the speed (90 = stop).
 // One portion = turn one way, short pause, turn back, then detach() to stop.
@@ -621,38 +695,26 @@ void feederStop() {
 void feederSpin(int speed, int ms) {
   feederServo.attach(PIN_FEEDER);
   feederServo.write(speed);
-  delay(ms);
+  vTaskDelay(pdMS_TO_TICKS(ms));
   feederStop();
 }
 
 void feederDispense(int portions) {
   for (int i = 0; i < portions; i++) {
     feederSpin(FEEDER_SPEED, FEEDER_TIME_MS);        // turn one way
-    delay(300);
+    vTaskDelay(pdMS_TO_TICKS(300));
     feederSpin(FEEDER_BACK_SPEED, FEEDER_BACK_MS);   // turn back
-    if (i < portions - 1) delay(FEEDER_PAUSE_MS);
+    if (i < portions - 1) vTaskDelay(pdMS_TO_TICKS(FEEDER_PAUSE_MS));
   }
 }
 
 void setupFeeder() { feederStop(); }   // make sure it is not spinning at boot
 
 void reportFeeder(bool on, const char *note = nullptr) {
-  if (!ensureToken()) return;
   JsonDocument doc;
   doc["on"] = on;
   if (note) doc["note"] = note;
-  doc["ts"][".sv"] = "timestamp";
-  String json;
-  serializeJson(doc, json);
-  firebaseSend("PUT", "devices/feeder", json);
-}
-
-// settings/schedule/portions, default 1
-int readPortions() {
-  String body;
-  if (firebaseSend("GET", "settings/schedule/portions", "", &body) != 200) return 1;
-  int n = body.toInt();   // "null" -> 0
-  return constrain(n > 0 ? n : 1, 1, FEEDER_MAX_PORTIONS);
+  cloudWrite("PUT", "devices/feeder", doc);
 }
 
 void feed(int portions, const char *by) {
@@ -670,10 +732,7 @@ void feed(int portions, const char *by) {
   JsonDocument log;
   log["portions"] = portions;
   log["by"] = by;
-  log["ts"][".sv"] = "timestamp";
-  String json;
-  serializeJson(log, json);
-  firebaseSend("POST", "feed_log", json);
+  cloudWrite("POST", "feed_log", log);
 }
 
 // ---------- Real time (for command expiry) ----------
@@ -686,6 +745,42 @@ uint64_t nowMs() {
 }
 
 bool clockSynced() { return time(nullptr) > 1700000000; }   // NTP has set the clock
+
+// ---------- Polling Firebase - cloudTask ----------
+// Reads control/ and hands the snapshot to controlTask, which decides what the pumps do.
+void pollControl() {
+  if (!ensureToken()) return;
+  String body;
+  if (firebaseSend("GET", "control", "", &body) != 200) return;
+
+  JsonDocument doc;
+  if (deserializeJson(doc, body)) return;   // "null" when nothing has been written yet -> doc stays empty
+
+  ActuatorCmd c = {};
+  c.kind = ActuatorCmd::CONTROL;
+  c.estop = doc["estop"]["on"] | false;
+  strlcpy(c.by, doc["estop"]["by"] | "?", sizeof(c.by));
+  for (int i = 0; i < NUM_PUMPS; i++) c.want[i] = doc[pumps[i].id]["on"] | false;   // id is const: safe to read
+  if (xQueueSend(actuatorQueue, &c, 0) != pdTRUE) Serial.println(" RTOS     : actuatorQueue full - control snapshot dropped");
+}
+
+// Ask controlTask to run the feeder (it owns the servo and knows the e-stop state)
+void requestFeed(int portions, const char *by) {
+  ActuatorCmd c = {};
+  c.kind = ActuatorCmd::FEED;
+  c.portions = portions;
+  strlcpy(c.by, by, sizeof(c.by));
+  if (xQueueSend(actuatorQueue, &c, pdMS_TO_TICKS(1000)) != pdTRUE)
+    Serial.println(" RTOS     : actuatorQueue full - feed command dropped");
+}
+
+// settings/schedule/portions, default 1
+int readPortions() {
+  String body;
+  if (firebaseSend("GET", "settings/schedule/portions", "", &body) != 200) return 1;
+  int n = body.toInt();   // "null" -> 0
+  return constrain(n > 0 ? n : 1, 1, FEEDER_MAX_PORTIONS);
+}
 
 // The dashboard pushes commands/{id} = {cmd, by, ts}. The e-stop state itself comes
 // from control/estop, so estop/resume commands are only logged and removed.
@@ -718,8 +813,7 @@ void pollCommands() {
       // Portions picked on the dashboard; else settings/schedule/portions
       int portions = kv.value()["portions"] | 0;
       portions = portions > 0 ? constrain(portions, 1, FEEDER_MAX_PORTIONS) : readPortions();
-      String who = by;
-      feed(portions, who.c_str());
+      requestFeed(portions, by);
     }
   }
 }
@@ -746,23 +840,8 @@ void checkFeedSchedule() {
   for (JsonVariant v : doc.as<JsonArray>()) {
     if (strcmp(v | "", hhmm) == 0) {
       lastSlot = slot;
-      feed(readPortions(), "schedule");
+      requestFeed(readPortions(), "schedule");
       return;
-    }
-  }
-}
-
-void checkPumpSafety() {
-  for (auto &p : pumps) {
-    if (!p.on) continue;
-    if (millis() - p.onSince > PUMP_MAX_RUN_MS) {
-      Serial.printf(" SAFETY   : %s ran %lu min - turning off\n", p.name, (unsigned long)(PUMP_MAX_RUN_MS / 60000));
-      forceOff(p, "Stopped: max run time reached");
-    } else if (millis() - lastControlOk > FAILSAFE_MS) {
-      Serial.printf(" SAFETY   : no contact with Firebase for %lu s - %s off\n",
-                    (unsigned long)(FAILSAFE_MS / 1000), p.name);
-      setPump(p, false);
-      p.clearControl = true;   // switch the dashboard off once we're back online
     }
   }
 }
@@ -790,7 +869,7 @@ void connectWifi() {
   }
 }
 
-// ---------- ESP-NOW receive (runs in Wi-Fi task: keep it short) ----------
+// ---------- ESP-NOW receive (runs in the Wi-Fi task: only copy into the queue) ----------
 #if ESP_ARDUINO_VERSION_MAJOR >= 3
 void onRecv(const esp_now_recv_info_t *, const uint8_t *data, int len) {
 #else
@@ -798,7 +877,7 @@ void onRecv(const uint8_t *, const uint8_t *data, int len) {
 #endif
   if (len != sizeof(NodeReading)) return;
   if (((const NodeReading *)data)->version != MSG_VERSION) return;
-  xQueueSend(rxQueue, data, 0);  // drop if queue full
+  if (xQueueSend(rxQueue, data, 0) != pdTRUE) readingsDropped++;   // never block the Wi-Fi task
 }
 
 NodeStats *statsFor(const char *id) {
@@ -820,6 +899,7 @@ void printValue(const char *name, bool ok, float value, const char *unit, int de
   Serial.println();
 }
 
+// rxTask: one reading from a sensor node
 void handleReading(NodeReading &r) {
   r.nodeId[sizeof(r.nodeId) - 1] = '\0';
 
@@ -833,10 +913,11 @@ void handleReading(NodeReading &r) {
 
   // Water temp is measured here on the gateway, not on the node: put it into the reading,
   // and redo the node's TDS (which assumed 25 C) with the real temperature.
-  if (waterTempValid()) {
-    r.waterTempC = waterTempC;
+  float tNow;
+  if (getWaterTemp(tNow)) {
+    r.waterTempC = tNow;
     r.flags &= ~FLAG_TEMP_FAIL;
-    if (!(r.flags & FLAG_TDS_FAIL)) r.tdsPpm = voltageToTDS(r.tdsVolt, waterTempC);
+    if (!(r.flags & FLAG_TDS_FAIL)) r.tdsPpm = voltageToTDS(r.tdsVolt, tNow);
   } else {
     r.flags |= FLAG_TEMP_FAIL;
   }
@@ -882,7 +963,8 @@ void handleReading(NodeReading &r) {
     doc["rx"]   = s->received;
     doc["lost"] = s->lost;
   }
-  upload(r.nodeId, doc);
+  cloudWrite("PUT",  String("latest/") + r.nodeId, doc);     // what the dashboard shows now
+  cloudWrite("POST", String("readings/") + r.nodeId, doc);   // history
 
   // ---- Alerts ----
   checkFault("Water temp", tempFault, tempOk);
@@ -893,6 +975,95 @@ void handleReading(NodeReading &r) {
   checkRange(PH_RANGE, phWatch, phOk, r.ph);
   checkRange(TURB_RANGE, turbWatch, turbOk, r.turbidityNtu);
   checkRange(TDS_RANGE, tdsWatch, tdsOk, r.tdsPpm);
+}
+
+// ======================= Tasks =======================
+
+// Priority 4. Sleeps on actuatorQueue; wakes for a command or every SAFETY_CHECK_MS
+// to run the pump timers, so safety never waits for the network.
+void controlTask(void *) {
+  lastControlOk = millis();
+  for (;;) {
+    ActuatorCmd c;
+    if (xQueueReceive(actuatorQueue, &c, pdMS_TO_TICKS(SAFETY_CHECK_MS)) == pdTRUE) {
+      if (c.kind == ActuatorCmd::CONTROL) applyControl(c);
+      else                                feed(c.portions, c.by);
+    }
+    checkPumpSafety();
+  }
+}
+
+// Priority 3. Blocks on rxQueue (no polling); the 1 s timeout is only for the offline check.
+void rxTask(void *) {
+  uint32_t lastRxMs = millis();
+  uint32_t lastWarn = 0;
+  for (;;) {
+    NodeReading r;
+    if (xQueueReceive(rxQueue, &r, pdMS_TO_TICKS(1000)) == pdTRUE) {
+      handleReading(r);
+      lastRxMs = millis();
+    }
+
+    int off = updateWatch(nodeOffline, millis() - lastRxMs > NODE_OFFLINE_MS, 1);
+    if (off > 0) raiseAlert("offline", "crit", "Sensor node is offline (no data for " + String(NODE_OFFLINE_MS / 1000) + " s)");
+    if (off < 0) raiseAlert("offline", "info", "Sensor node is back online");
+
+    if (millis() - lastRxMs > NO_DATA_WARN_MS && millis() - lastWarn > NO_DATA_WARN_MS) {
+      lastWarn = millis();
+      Serial.printf(" ... no data for %lu s (sensor node off / wrong GATEWAY_MAC?)\n",
+                    (unsigned long)((millis() - lastRxMs) / 1000));
+    }
+  }
+}
+
+// Priority 2. Water temp about once a second; levels + heartbeat every GATEWAY_STATUS_MS.
+void sensorTask(void *) {
+  uint32_t lastStatus = 0;
+  bool first = true;
+  for (;;) {
+    readWaterTemp();   // sleeps ~800 ms while the DS18B20 converts
+    if (first || millis() - lastStatus >= GATEWAY_STATUS_MS) {
+      first = false;
+      lastStatus = millis();
+      readLevels();
+      uploadGatewayStatus();
+    }
+    vTaskDelay(pdMS_TO_TICKS(200));
+  }
+}
+
+// Priority 1. Runs queued jobs one at a time and polls control/, commands/ and the
+// feed schedule on time.
+void cloudTask(void *) {
+  uint32_t lastControl = 0, lastCommands = 0, lastSchedule = 0;
+  for (;;) {
+    CloudJob *j;
+    // Wait at most 100 ms for a job, so the polls below still run on schedule
+    if (xQueueReceive(cloudQueue, &j, pdMS_TO_TICKS(100)) == pdTRUE) {
+      if (ensureToken()) {   // offline: the job is dropped (as before); E4 store-and-forward would keep it
+        if (j->kind == CloudJob::ALERT) {
+          sendAlert(*j);
+        } else {
+          int code = firebaseSend(j->method.c_str(), j->path, j->body);
+          if (code != 200) Serial.printf(" Firebase : %s %s failed (%s)\n", j->method.c_str(), j->path.c_str(), httpText(code).c_str());
+        }
+      }
+      delete j;
+    }
+
+    if (millis() - lastControl >= CONTROL_POLL_MS) {
+      lastControl = millis();
+      pollControl();
+    }
+    if (millis() - lastCommands >= COMMAND_POLL_MS) {
+      lastCommands = millis();
+      pollCommands();
+    }
+    if (millis() - lastSchedule >= FEED_SCHEDULE_POLL_MS) {
+      lastSchedule = millis();
+      checkFeedSchedule();
+    }
+  }
 }
 
 // ---------- Setup ----------
@@ -911,7 +1082,15 @@ void setup() {
   connectWifi();
   configTime(7 * 3600, 0, "pool.ntp.org", "time.google.com");   // real time for command expiry
 
-  rxQueue = xQueueCreate(16, sizeof(NodeReading));
+  rxQueue       = xQueueCreate(16, sizeof(NodeReading));
+  cloudQueue    = xQueueCreate(32, sizeof(CloudJob *));
+  actuatorQueue = xQueueCreate(8,  sizeof(ActuatorCmd));
+  tempMutex     = xSemaphoreCreateMutex();
+  if (!rxQueue || !cloudQueue || !actuatorQueue || !tempMutex) {
+    Serial.println("RTOS objects could not be created - restarting...");
+    delay(1000);
+    ESP.restart();
+  }
 
   if (esp_now_init() != ESP_OK) {
     Serial.println("ESP-NOW init failed - restarting...");
@@ -924,77 +1103,45 @@ void setup() {
   Serial.println(" SMART AQUARIUM - GATEWAY");
   Serial.printf(" MAC      : %s   <-- ใส่ค่านี้ใน GATEWAY_MAC ของ sensor-node\n", WiFi.macAddress().c_str());
   Serial.printf(" ESP-NOW  : channel %d, waiting for sensor nodes...\n", WiFi.channel());
-  hr();
-
-  if (WiFi.status() == WL_CONNECTED && firebaseLogin()) {
-    // After a reboot the pumps always start OFF: reset the dashboard switches to match,
-    // so a pump that was on before the reboot doesn't start again by itself.
-    for (auto &p : pumps) {
-      p.clearControl = !clearControl(p);
-      reportPump(p, nullptr);
-    }
-  } else {
-    for (auto &p : pumps) p.clearControl = true;
-  }
   Serial.printf(" Pumps    : drain D%d, refill D%d (relay active %s)\n",
                 PIN_DRAIN, PIN_REFILL, RELAY_ACTIVE_LOW ? "LOW" : "HIGH");
   Serial.printf(" Feeder   : 360 servo D%d, write(%d) %d ms, back write(%d) %d ms per portion\n",
                 PIN_FEEDER, FEEDER_SPEED, FEEDER_TIME_MS, FEEDER_BACK_SPEED, FEEDER_BACK_MS);
   Serial.printf(" Sonar    : food trig D%d echo D%d, water trig D%d echo D%d\n",
                 foodSonar.trig, foodSonar.echo, waterSonar.trig, waterSonar.echo);
-  if (WiFi.status() == WL_CONNECTED && ensureToken()) {
-    reportFeeder(false);
+  hr();
+
+  // After a reboot the pumps always start OFF: reset the dashboard switches to match,
+  // so a pump that was on before the reboot doesn't start again by itself.
+  // clearPending keeps re-writing it until control/ shows the switch off.
+  for (auto &p : pumps) {
+    p.clearPending = true;
+    queueClearControl(p);
+    reportPump(p, nullptr);
+  }
+  reportFeeder(false);
+  if (WiFi.status() == WL_CONNECTED) {
     raiseAlert("offline", "info", "Gateway started",
                {{"IP", WiFi.localIP().toString()}, {"Wi-Fi", String(WiFi.RSSI()) + " dBm"}});
   }
-  lastRxMs = millis();
-  lastControlOk = millis();
+
+  // All on core 1 (core 0 runs Wi-Fi), so the priorities decide who runs first.
+  xTaskCreatePinnedToCore(controlTask, "control", 4096,  nullptr, PRIO_CONTROL, &hControl, APP_CORE);
+  xTaskCreatePinnedToCore(rxTask,      "rx",      6144,  nullptr, PRIO_RX,      &hRx,      APP_CORE);
+  xTaskCreatePinnedToCore(sensorTask,  "sensor",  4096,  nullptr, PRIO_SENSOR,  &hSensor,  APP_CORE);
+  xTaskCreatePinnedToCore(cloudTask,   "cloud",   12288, nullptr, PRIO_CLOUD,   &hCloud,   APP_CORE);
+  Serial.println(" RTOS     : tasks control(4) rx(3) sensor(2) cloud(1) started");
 }
 
-// ---------- Loop ----------
+// ---------- Loop: RTOS health report (evidence for the report: stack margins, queue use) ----------
 void loop() {
-  pollWaterTemp();
-
-  NodeReading r;
-  if (xQueueReceive(rxQueue, &r, pdMS_TO_TICKS(100)) == pdTRUE) {
-    handleReading(r);
-    lastRxMs = millis();
-  }
-
-  static uint32_t lastControl = 0;
-  if (millis() - lastControl >= CONTROL_POLL_MS) {
-    lastControl = millis();
-    pollControl();
-  }
-  checkPumpSafety();
-
-  static uint32_t lastCommands = 0;
-  if (millis() - lastCommands >= COMMAND_POLL_MS) {
-    lastCommands = millis();
-    pollCommands();
-  }
-
-  static uint32_t lastSchedule = 0;
-  if (millis() - lastSchedule >= FEED_SCHEDULE_POLL_MS) {
-    lastSchedule = millis();
-    checkFeedSchedule();
-  }
-
-  static uint32_t lastStatus = 0;
-  if (lastStatus == 0 || millis() - lastStatus >= GATEWAY_STATUS_MS) {
-    lastStatus = millis();
-    readLevels();
-    uploadGatewayStatus();
-  }
-
-  int off = updateWatch(nodeOffline, millis() - lastRxMs > NODE_OFFLINE_MS, 1);
-  if (off > 0) raiseAlert("offline", "crit", "Sensor node is offline (no data for " + String(NODE_OFFLINE_MS / 1000) + " s)");
-  if (off < 0) raiseAlert("offline", "info", "Sensor node is back online");
-
-  static uint32_t lastWarn = 0;
-  if (millis() - lastRxMs > NO_DATA_WARN_MS && millis() - lastWarn > NO_DATA_WARN_MS) {
-    lastWarn = millis();
-    Serial.printf(" ... no data for %lu s (sensor node off / wrong GATEWAY_MAC?)\n",
-                  (unsigned long)((millis() - lastRxMs) / 1000));
-  }
+  vTaskDelay(pdMS_TO_TICKS(30000));
+  // On ESP32 the high-water mark is in bytes: the least free stack each task has ever had
+  Serial.printf(" RTOS     : free heap %lu B (min %lu) | stack free B: control %u rx %u sensor %u cloud %u | "
+                "cloudQ %u/32 rxQ %u/16 | dropped jobs %lu readings %lu\n",
+                (unsigned long)ESP.getFreeHeap(), (unsigned long)ESP.getMinFreeHeap(),
+                (unsigned)uxTaskGetStackHighWaterMark(hControl), (unsigned)uxTaskGetStackHighWaterMark(hRx),
+                (unsigned)uxTaskGetStackHighWaterMark(hSensor),  (unsigned)uxTaskGetStackHighWaterMark(hCloud),
+                (unsigned)uxQueueMessagesWaiting(cloudQueue), (unsigned)uxQueueMessagesWaiting(rxQueue),
+                (unsigned long)jobsDropped.load(), (unsigned long)readingsDropped.load());
 }
