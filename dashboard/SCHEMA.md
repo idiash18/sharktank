@@ -55,14 +55,9 @@ void handleCommand(const String& key, const String& cmd, uint64_t ts) {
 }
 ```
 
-## Suggested rules
+## Rules
 
-```json
-{
-  "rules": {
-    ".read": "auth != null",
-    ".write": "auth != null",
-    "readings": { "$id": { ".indexOn": ["ts"] } }
-  }
-}
-```
+The rules are in `database.rules.json` (deploy: `firebase deploy --only database`).
+Only the gateway account (`GATEWAY_UID`) and the group's verified Google accounts
+can read or write. Keep the email regex there in step with `ALLOWED_EMAILS` in
+`src/lib/config.ts`.

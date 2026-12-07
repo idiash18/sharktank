@@ -1,16 +1,19 @@
 "use client";
 
 import { useState } from "react";
+import { signOut } from "firebase/auth";
+import { auth } from "@/lib/firebase";
 import { ONLINE_WINDOW_MS, TANK_NAME } from "@/lib/config";
 import { setEmergencyStop } from "@/lib/data";
 import { fmtAgo, fmtDayDate, fmtTime } from "@/lib/format";
 import { Button, Modal, StatusDot } from "./ui";
 
-export default function Header({ now, nodeTs, gatewayTs, estopOn }: {
+export default function Header({ now, nodeTs, gatewayTs, estopOn, email }: {
   now: number;
   nodeTs?: number;
   gatewayTs?: number;
   estopOn: boolean;
+  email: string;
 }) {
   const [confirm, setConfirm] = useState(false);
   const [busy, setBusy] = useState(false);
@@ -60,6 +63,9 @@ export default function Header({ now, nodeTs, gatewayTs, estopOn }: {
         <Button variant={estopOn ? "primary" : "danger"} onClick={() => setConfirm(true)}>
           <StopIcon />
           {estopOn ? "Resume" : "Emergency stop"}
+        </Button>
+        <Button variant="ghost" onClick={() => signOut(auth)} title={`Signed in as ${email}`}>
+          Sign out
         </Button>
       </div>
 

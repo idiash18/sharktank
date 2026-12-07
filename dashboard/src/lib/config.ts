@@ -4,6 +4,15 @@ export const TANK_NAME = "Living room aquarium";
 export const NODE_ID = "node1"; // sensor node whose water readings are shown
 export const GATEWAY_ID = "gateway";
 
+// Google accounts allowed to open the dashboard. The real lock is the database
+// rules (database.rules.json): keep this list and the regex there in step.
+export const ALLOWED_EMAILS = [
+  "act25566@gmail.com",
+  "pimjun.r@gmail.com",
+  "cream.kannawat@gmail.com",
+  "punna2007@gmail.com",
+];
+
 // A device counts as online if its last upload is newer than this.
 // Sensor node sends every 5 s, gateway uploads its own sensors every 10 s.
 export const ONLINE_WINDOW_MS = 30_000;

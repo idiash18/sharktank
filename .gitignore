@@ -1,0 +1,5 @@
+# Secrets: never commit. Only the *.example files with placeholders belong in git.
+**/include/secrets.h
+.env
+.env.*
+!.env.example

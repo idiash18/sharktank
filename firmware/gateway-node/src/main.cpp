@@ -13,6 +13,7 @@
 #include <vector>
 #include "message.h"
 #include "secrets.h"  // WIFI_SSID, WIFI_PASS, FB_API_KEY, FB_DB_URL, FB_EMAIL, FB_PASSWORD
+#include "root_ca.h"  // ROOT_CA_PEM: Google Trust Services roots for HTTPS
 
 // ======================= FreeRTOS design (E1) =======================
 //
@@ -79,7 +80,7 @@ String httpText(int code) { return code > 0 ? String(code) : HTTPClient::errorTo
 bool firebaseLogin() {
   if (WiFi.status() != WL_CONNECTED) return false;
   WiFiClientSecure client;
-  client.setInsecure();   // skip certificate check (fine for a class project)
+  client.setCACert(ROOT_CA_PEM);   // verify the server certificate against ROOT_CA_PEM
   HTTPClient http;
   http.begin(client, String("https://identitytoolkit.googleapis.com/v1/accounts:signInWithPassword?key=") + FB_API_KEY);
   http.addHeader("Content-Type", "application/json");
@@ -116,7 +117,7 @@ bool ensureToken() {
 // "PATCH" updates some children, "DELETE" removes. If `response` is given, the reply body is stored in it.
 int firebaseSend(const char *method, const String &path, const String &json, String *response = nullptr) {
   WiFiClientSecure client;
-  client.setInsecure();
+  client.setCACert(ROOT_CA_PEM);   // verify the server certificate against ROOT_CA_PEM
   HTTPClient http;
   http.begin(client, String(FB_DB_URL) + "/" + path + ".json?auth=" + idToken);
   http.addHeader("Content-Type", "application/json");
@@ -216,7 +217,7 @@ bool sendDiscord(const char *type, const char *level, const String &title,
                  const std::vector<AlertField> &fields) {
   if (strlen(DISCORD_WEBHOOK_URL) == 0 || WiFi.status() != WL_CONNECTED) return false;
   WiFiClientSecure client;
-  client.setInsecure();
+  client.setCACert(ROOT_CA_PEM);   // verify the server certificate against ROOT_CA_PEM
   HTTPClient http;
   http.begin(client, DISCORD_WEBHOOK_URL);
   http.addHeader("Content-Type", "application/json");

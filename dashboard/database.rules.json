@@ -1,0 +1,7 @@
+{
+  "rules": {
+    ".read":  "auth != null && (auth.uid === 'GATEWAY_UID' || (auth.token.email_verified === true && auth.token.email.matches(/^(act25566|pimjun\\.r|cream\\.kannawat|punna2007)@gmail\\.com$/)))",
+    ".write": "auth != null && (auth.uid === 'GATEWAY_UID' || (auth.token.email_verified === true && auth.token.email.matches(/^(act25566|pimjun\\.r|cream\\.kannawat|punna2007)@gmail\\.com$/)))",
+    "readings": { "$id": { ".indexOn": ["ts"] } }
+  }
+}

@@ -1,9 +1,10 @@
 "use client";
 
 import { useEffect, useState } from "react";
-import { signInAnonymously } from "firebase/auth";
+import { GoogleAuthProvider, signInWithPopup, signOut } from "firebase/auth";
 import { auth } from "@/lib/firebase";
 import {
+  ALLOWED_EMAILS,
   COMMAND_TTL_MS,
   FOOD_LOW_PCT,
   GATEWAY_ID,
@@ -40,37 +41,89 @@ import TanksCard from "./TanksCard";
 import DevicesCard from "./DevicesCard";
 import ScheduleCard from "./ScheduleCard";
 import AlertsCard from "./AlertsCard";
+import { Button } from "./ui";
 
-// No sign-in page: the dashboard signs in anonymously in the background so the
-// database rules ("auth != null") still apply.
+// Sign in with Google. Only the group's accounts (ALLOWED_EMAILS) get the dashboard;
+// the database rules enforce the same list, so this screen is not the only lock.
+// Nothing subscribes to the database until the account is allowed.
 export default function Dashboard() {
   const user = useAuthUser();
-  const [error, setError] = useState("");
 
+  // An old anonymous session from the previous version: drop it and show the login.
   useEffect(() => {
-    if (user !== null) return;
-    signInAnonymously(auth).catch((err: { code?: string; message?: string }) =>
-      setError(err.code ?? err.message ?? String(err)),
-    );
+    if (user?.isAnonymous) signOut(auth);
   }, [user]);
 
-  if (error) {
-    return (
-      <Splash
-        text={`Could not connect to Firebase: ${error}`}
-        hint={
-          error === "auth/admin-restricted-operation" || error === "auth/operation-not-allowed"
-            ? "Turn on Anonymous sign-in in Firebase Console → Authentication → Sign-in method."
-            : undefined
-        }
-      />
-    );
+  if (user === undefined) return <Splash text="Connecting…" />;
+  if (user === null || user.isAnonymous) return <LoginScreen />;
+
+  const email = (user.email ?? "").toLowerCase();
+  if (!user.emailVerified || !ALLOWED_EMAILS.includes(email)) {
+    return <AccessDenied email={user.email ?? "this account"} />;
   }
-  if (!user) return <Splash text="Connecting…" />;
-  return <LiveDashboard />;
+  return <LiveDashboard email={email} />;
 }
 
-function LiveDashboard() {
+function LoginScreen() {
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState("");
+
+  async function login() {
+    setBusy(true);
+    setError("");
+    try {
+      await signInWithPopup(auth, new GoogleAuthProvider());
+    } catch (err) {
+      const code = (err as { code?: string }).code ?? String(err);
+      if (code !== "auth/popup-closed-by-user" && code !== "auth/cancelled-popup-request") setError(code);
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  return (
+    <main className="grid min-h-screen place-items-center px-4">
+      <div className="w-full max-w-sm rounded-2xl border border-slate-200/80 bg-white p-8 text-center shadow-sm">
+        <h1 className="text-xl font-bold tracking-tight text-slate-900">
+          Shar<span className="text-sky-700">K</span>Tan<span className="text-sky-700">K</span>
+        </h1>
+        <p className="mt-1 text-sm text-slate-500">Smart aquarium dashboard · group members only</p>
+        <Button variant="primary" className="mt-6 w-full" onClick={login} disabled={busy}>
+          {busy ? "Signing in…" : "Sign in with Google"}
+        </Button>
+        {error && (
+          <p className="mt-3 text-sm text-rose-600">
+            Could not sign in: {error}
+            {error === "auth/operation-not-allowed" && (
+              <span className="block text-slate-500">Turn on Google in Firebase Console → Authentication → Sign-in method.</span>
+            )}
+            {error === "auth/unauthorized-domain" && (
+              <span className="block text-slate-500">Add this site to Firebase Console → Authentication → Settings → Authorized domains.</span>
+            )}
+          </p>
+        )}
+      </div>
+    </main>
+  );
+}
+
+function AccessDenied({ email }: { email: string }) {
+  return (
+    <main className="grid min-h-screen place-items-center px-4">
+      <div className="w-full max-w-sm rounded-2xl border border-rose-200 bg-white p-8 text-center shadow-sm">
+        <h1 className="text-xl font-bold text-rose-700">Access denied</h1>
+        <p className="mt-2 text-sm text-slate-600">
+          <b>{email}</b> is not allowed to use this dashboard. Sign in with a group member&apos;s Google account.
+        </p>
+        <Button className="mt-6 w-full" onClick={() => signOut(auth)}>
+          Sign out
+        </Button>
+      </div>
+    </main>
+  );
+}
+
+function LiveDashboard({ email }: { email: string }) {
   const now = useServerNow();
   const node = useValue<NodeLatest>(`latest/${NODE_ID}`);
   const gateway = useValue<GatewayLatest>(`latest/${GATEWAY_ID}`).data;
@@ -120,7 +173,7 @@ function LiveDashboard() {
 
   return (
     <main className="mx-auto w-full max-w-7xl space-y-5 px-4 py-6 sm:px-6 lg:py-8">
-      <Header now={now} nodeTs={n?.ts} gatewayTs={gateway?.ts} estopOn={estopOn} />
+      <Header now={now} nodeTs={n?.ts} gatewayTs={gateway?.ts} estopOn={estopOn} email={email} />
 
       {estopOn && (
         <div className="rounded-xl border border-rose-200 bg-rose-50 px-4 py-3 text-sm text-rose-800">
