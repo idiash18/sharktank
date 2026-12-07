@@ -10,7 +10,6 @@ import {
   METRIC_KEYS,
   NODE_ID,
   ONLINE_WINDOW_MS,
-  WATER_CHANGE_USES_PCT,
   type MetricKey,
 } from "@/lib/config";
 import {
@@ -116,8 +115,6 @@ function LiveDashboard() {
   const aq = gateway?.water_pct;
   if (aq !== undefined && aq < 75) extra.push({ level: aq < 60 ? "bad" : "watch", text: "the aquarium water level is low" });
   if (tanks?.food !== undefined && tanks.food < FOOD_LOW_PCT) extra.push({ level: "watch", text: "the food container is low" });
-  if (tanks?.fresh !== undefined && tanks.fresh < WATER_CHANGE_USES_PCT) extra.push({ level: "watch", text: "the fresh-water tank needs refilling" });
-  if (tanks?.waste !== undefined && 100 - tanks.waste < WATER_CHANGE_USES_PCT) extra.push({ level: "watch", text: "the waste tank needs emptying" });
 
   const estopOn = !!control?.estop?.on;
 

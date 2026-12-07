@@ -724,6 +724,34 @@ void pollCommands() {
   }
 }
 
+// settings/schedule/feed_times = ["08:00", "18:00"] (local time, set on the dashboard).
+// Checked every FEED_SCHEDULE_POLL_MS; each slot runs once per day.
+const uint32_t FEED_SCHEDULE_POLL_MS = 20000;
+
+void checkFeedSchedule() {
+  if (!clockSynced() || !ensureToken()) return;
+  time_t t = time(nullptr);
+  struct tm lt;
+  localtime_r(&t, &lt);
+  char hhmm[6], slot[16];
+  strftime(hhmm, sizeof(hhmm), "%H:%M", &lt);
+  strftime(slot, sizeof(slot), "%Y%m%d%H%M", &lt);
+  static String lastSlot;
+  if (lastSlot == slot) return;
+
+  String body;
+  if (firebaseSend("GET", "settings/schedule/feed_times", "", &body) != 200) return;
+  JsonDocument doc;
+  if (deserializeJson(doc, body)) return;
+  for (JsonVariant v : doc.as<JsonArray>()) {
+    if (strcmp(v | "", hhmm) == 0) {
+      lastSlot = slot;
+      feed(readPortions(), "schedule");
+      return;
+    }
+  }
+}
+
 void checkPumpSafety() {
   for (auto &p : pumps) {
     if (!p.on) continue;
@@ -944,6 +972,12 @@ void loop() {
   if (millis() - lastCommands >= COMMAND_POLL_MS) {
     lastCommands = millis();
     pollCommands();
+  }
+
+  static uint32_t lastSchedule = 0;
+  if (millis() - lastSchedule >= FEED_SCHEDULE_POLL_MS) {
+    lastSchedule = millis();
+    checkFeedSchedule();
   }
 
   static uint32_t lastStatus = 0;

@@ -13,12 +13,12 @@ on the dashboard.
 | `hourly/{id}/{YYYYMMDDHH}` | gateway (todo) | R | `{ts, ph, water_temp, tds, turbidity}` hourly averages – lets the chart show 7 days cheaply |
 | `forecast/{metric}` | AI (todo, M4) | R | `{updated, model, limit, reach_at, points: [{ts, v}, …]}` – `metric` is `tds`, `ph`, `water_temp` or `turbidity` |
 | `ai/status` | AI (todo, M4) | R | `{updated, anomaly: bool, summary?: string}` |
-| `tanks` | gateway (`food` exists, PATCHed) | R | `{fresh, waste, food}` in % full |
+| `tanks` | gateway (`food` exists, PATCHed) | R | `{food}` in % full |
 | `devices/{id}` | gateway (`drain`, `refill`, `feeder` exist) | R | `{on: bool, note?: string, ts}` – ids: `filter, air, led, drain, refill, feeder` |
 | `water_change` | gateway (todo) | R | `{running, step: "drain"\|"refill", last_at, last_pct}` |
 | `feed_log/{push}` | gateway (exists) | R | `{ts, portions, by}` |
 | `alerts/{push}` | gateway (exists, M6) | R | `{title, ts, level: "info"\|"warn"\|"crit", type, discord: bool}` |
-| `settings/schedule` | you (Firebase console) | R | `{feed_times: ["08:00","18:00"], portions: 1, led_on: "08:00", led_off: "20:00"}` |
+| `settings/schedule` | dashboard (`feed_times`), you (rest, Firebase console) | R/W | `{feed_times: ["08:00","18:00"], portions: 1, led_on: "08:00", led_off: "20:00"}` – gateway feeds `portions` at each `feed_times` slot (local time, UTC+7) |
 | `settings/alerts/{type}` | dashboard | R/W | `true`/`false` – types listed in `src/lib/config.ts` (`ALERT_TYPES`); missing = on |
 | `control/estop` | dashboard | R/W | `{on: bool, by, ts}` – gateway must stop all pumps + feeder while `on` |
 | `control/{device}` | dashboard | W | `{on: bool, by, ts}` – manual switch for `filter`, `air`, `led` |

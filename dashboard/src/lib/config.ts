@@ -52,8 +52,6 @@ export const METRIC_KEYS = Object.keys(METRICS) as MetricKey[];
 // Aquarium / food levels: calibrated in the gateway firmware (AQUARIUM_EMPTY_MM,
 // AQUARIUM_FULL_MM, FOOD_EMPTY_MM, FOOD_FULL_MM in firmware/gateway-node/src/main.cpp).
 
-// How much of the fresh-water / waste container one water change uses.
-export const WATER_CHANGE_USES_PCT = 20;
 export const FOOD_LOW_PCT = 20;
 
 // Devices shown in the Devices card. "auto" devices are run only by the
@@ -71,7 +69,7 @@ export const ALERT_TYPES = [
   { id: "water_quality", label: "Water quality out of the safe range" },
   { id: "trend", label: "Unusual trends found by the AI" },
   { id: "food_low", label: "Food container is low" },
-  { id: "tanks", label: "Fresh-water / waste tank needs attention" },
+  { id: "tanks", label: "Aquarium water level is low" },
   { id: "offline", label: "Sensor node or gateway goes offline / comes back" },
   { id: "water_change", label: "Water change started / finished" },
   { id: "sensor_fault", label: "A sensor is unplugged or not responding" },

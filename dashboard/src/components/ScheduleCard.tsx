@@ -1,8 +1,9 @@
 "use client";
 
-import type { FeedLogEntry, Forecast, Schedule, WaterChange } from "@/lib/data";
+import { useState } from "react";
+import { setFeedTimes, type FeedLogEntry, type Forecast, type Schedule, type WaterChange } from "@/lib/data";
 import { fmtDayDate, fmtDuration, fmtTime } from "@/lib/format";
-import { Card } from "./ui";
+import { Button, Card } from "./ui";
 
 /** Today's timestamp for an "HH:MM" string. */
 function todayAt(hhmm: string, now: number): number {
@@ -31,11 +32,82 @@ export default function ScheduleCard({ schedule, feedLog, waterChange, tdsForeca
   });
   const next = rows.find((r) => !r.feed && r.at > now);
 
+  const [editing, setEditing] = useState(false);
+  const [newTime, setNewTime] = useState("08:00");
+  const [saving, setSaving] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+
+  async function save(list: string[]) {
+    setSaving(true);
+    setError(null);
+    try {
+      await setFeedTimes(list);
+    } catch (e) {
+      setError(e instanceof Error ? e.message : "Could not save");
+    } finally {
+      setSaving(false);
+    }
+  }
+
   return (
     <Card title="Schedule">
-      <p className="text-xs font-semibold tracking-wider text-slate-500">FEEDING TODAY</p>
+      <div className="flex items-center justify-between">
+        <p className="text-xs font-semibold tracking-wider text-slate-500">FEEDING TODAY</p>
+        <button
+          type="button"
+          onClick={() => setEditing((v) => !v)}
+          className="text-xs font-medium text-sky-700 hover:text-sky-900"
+        >
+          {editing ? "Done" : "Edit times"}
+        </button>
+      </div>
+      {editing && (
+        <div className="mt-2 rounded-lg bg-slate-50 p-3">
+          {times.length > 0 && (
+            <ul className="mb-3 flex flex-wrap gap-2">
+              {times.map((t) => (
+                <li key={t} className="inline-flex items-center gap-1 rounded-full bg-white px-2.5 py-1 text-sm tabular-nums ring-1 ring-inset ring-slate-300">
+                  {t}
+                  <button
+                    type="button"
+                    aria-label={`Remove ${t}`}
+                    disabled={saving}
+                    onClick={() => save(times.filter((x) => x !== t))}
+                    className="ml-0.5 text-slate-400 hover:text-rose-600 disabled:opacity-50"
+                  >
+                    ×
+                  </button>
+                </li>
+              ))}
+            </ul>
+          )}
+          <form
+            className="flex items-center gap-2"
+            onSubmit={(e) => {
+              e.preventDefault();
+              if (newTime && !times.includes(newTime)) save([...times, newTime]);
+            }}
+          >
+            <input
+              type="time"
+              required
+              value={newTime}
+              onChange={(e) => setNewTime(e.target.value)}
+              className="rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 text-sm tabular-nums text-slate-900"
+            />
+            <Button type="submit" variant="primary" disabled={saving || times.includes(newTime)}>
+              Add time
+            </Button>
+          </form>
+          {times.includes(newTime) && <p className="mt-1 text-xs text-slate-500">{newTime} is already set</p>}
+          {error && <p className="mt-1 text-xs text-rose-600">{error}</p>}
+          <p className="mt-2 text-xs text-slate-500">
+            The feeder gives {schedule?.portions ?? 1} portion{(schedule?.portions ?? 1) > 1 ? "s" : ""} at each time.
+          </p>
+        </div>
+      )}
       {rows.length === 0 ? (
-        <p className="mt-2 text-sm text-slate-400">No feeding times set (settings/schedule/feed_times)</p>
+        !editing && <p className="mt-2 text-sm text-slate-400">No feeding times set · tap “Edit times” to add one</p>
       ) : (
         <ul className="mt-2 space-y-1.5">
           {rows.map((r) => (

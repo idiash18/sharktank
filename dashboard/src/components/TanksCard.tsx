@@ -1,7 +1,7 @@
 "use client";
 
 import { useId } from "react";
-import { FOOD_LOW_PCT, WATER_CHANGE_USES_PCT } from "@/lib/config";
+import { FOOD_LOW_PCT } from "@/lib/config";
 import type { GatewayLatest, Tanks } from "@/lib/data";
 import type { Level } from "@/lib/format";
 import { Card } from "./ui";
@@ -12,7 +12,6 @@ import { Card } from "./ui";
 
 export default function TanksCard({ gateway, tanks }: { gateway: GatewayLatest | null; tanks: Tanks | null }) {
   const aq = gateway?.water_pct;
-  const changesLeft = (p: number) => Math.floor(p / WATER_CHANGE_USES_PCT);
 
   const items: { name: string; pct?: number; levelMm?: number; note: string; level: Level; color: string }[] = [
     {
@@ -25,20 +24,6 @@ export default function TanksCard({ gateway, tanks }: { gateway: GatewayLatest |
           : gateway?.water_level_mm !== undefined ? "above empty · full level not set" : "No level reading",
       level: aq === undefined ? "unknown" : aq >= 75 ? "good" : aq >= 60 ? "watch" : "bad",
       color: "#0284c7",
-    },
-    {
-      name: "Fresh water",
-      pct: tanks?.fresh,
-      note: tanks?.fresh === undefined ? "No sensor data" : `${changesLeft(tanks.fresh)} changes left`,
-      level: tanks?.fresh === undefined ? "unknown" : changesLeft(tanks.fresh) >= 2 ? "good" : changesLeft(tanks.fresh) >= 1 ? "watch" : "bad",
-      color: "#0ea5e9",
-    },
-    {
-      name: "Waste tank",
-      pct: tanks?.waste,
-      note: tanks?.waste === undefined ? "No sensor data" : `Room for ${changesLeft(100 - tanks.waste)}`,
-      level: tanks?.waste === undefined ? "unknown" : changesLeft(100 - tanks.waste) >= 2 ? "good" : changesLeft(100 - tanks.waste) >= 1 ? "watch" : "bad",
-      color: "#78716c",
     },
     {
       name: "Food",
@@ -55,7 +40,7 @@ export default function TanksCard({ gateway, tanks }: { gateway: GatewayLatest |
 
   return (
     <Card title="Tanks and food" subtitle="How full each container is right now">
-      <div className="grid grid-cols-4 gap-3">
+      <div className="grid grid-cols-2 gap-3">
         {items.map((it) => (
           <div key={it.name} className="flex flex-col items-center text-center">
             <Container pct={it.pct} color={it.color} />

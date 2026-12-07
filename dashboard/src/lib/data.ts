@@ -77,9 +77,7 @@ export interface DeviceState {
 }
 
 export interface Tanks {
-  fresh?: number; // percent full
-  waste?: number;
-  food?: number;
+  food?: number; // percent full
 }
 
 export interface Alert {
@@ -236,6 +234,12 @@ export async function setDevice(id: string, on: boolean) {
     by: auth.currentUser?.email ?? "dashboard",
     ts: serverTimestamp(),
   });
+}
+
+/** Daily feeding times ("HH:MM"); the gateway feeds at each one. */
+export async function setFeedTimes(times: string[]) {
+  const clean = [...new Set(times.filter((t) => /^([01]\d|2[0-3]):[0-5]\d$/.test(t)))].sort();
+  await set(ref(db, "settings/schedule/feed_times"), clean.length ? clean : null);
 }
 
 export async function setAlertPref(type: string, enabled: boolean) {
