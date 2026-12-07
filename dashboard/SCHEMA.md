@@ -58,6 +58,6 @@ void handleCommand(const String& key, const String& cmd, uint64_t ts) {
 ## Rules
 
 The rules are in `database.rules.json` (deploy: `firebase deploy --only database`).
-Only the gateway account (`GATEWAY_UID`) and the group's verified Google accounts
+Only the gateway account (`gateway@sharktank.com`, UID `vBxGKnAfisf65fyVqdLQkZYQzXm2`) and the group's verified Google accounts
 can read or write. Keep the email regex there in step with `ALLOWED_EMAILS` in
 `src/lib/config.ts`.
