@@ -89,6 +89,8 @@ String levelBar(int pct);
 
 // ---------- sensors.cpp: DS18B20, HC-SR04 (E2), heartbeat ----------
 extern volatile uint32_t echoIsrCount;
+struct LevelCal { long emptyMm, fullMm; };   // sensor distance (mm) at empty / full
+bool setLevelCalibration(const LevelCal &aquarium, const LevelCal &food);   // true = changed
 void sensorsSetup();
 bool getWaterTemp(float &t);
 void sensorTask(void *);

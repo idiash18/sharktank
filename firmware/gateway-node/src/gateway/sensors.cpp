@@ -121,26 +121,48 @@ static long sonarReadMm(const Sonar &s) {
 }
 
 // ---------- Levels ----------
+// Calibration (sensor distance at empty / full) comes from the dashboard's "Calibrate"
+// in settings/levels: cloudTask writes it with setLevelCalibration(), sensorTask reads
+// a copy. Both go through calMux.
 struct Level {
   const char *alertType, *alertLevel;
   const char *lowFmt, *okFmt, *field;   // alert texts, %d = percent
-  long emptyMm, fullMm;
+  LevelCal cal;                         // guarded by calMux
   int  lowPct;
-  long mm;                              // last reading, -1 = no echo
+  long mm;                              // last reading, -1 = no echo (sensorTask only)
   Watch low;
 };
 static Level food  = {"food_low", "warn", "Food container is low (%d%%)", "Food container refilled (%d%%)",
-                      "Food left", FOOD_EMPTY_MM, FOOD_FULL_MM, FOOD_LOW_PCT, -1, Watch()};
+                      "Food left", {FOOD_EMPTY_MM, FOOD_FULL_MM}, FOOD_LOW_PCT, -1, Watch()};
 static Level water = {"tanks", "crit", "Aquarium water level is low (%d%%) - check for leaks",
                       "Aquarium water level is back to normal (%d%%)", "Water level",
-                      AQUARIUM_EMPTY_MM, AQUARIUM_FULL_MM, AQUARIUM_LOW_PCT, -1, Watch()};
+                      {AQUARIUM_EMPTY_MM, AQUARIUM_FULL_MM}, AQUARIUM_LOW_PCT, -1, Watch()};
+static portMUX_TYPE calMux = portMUX_INITIALIZER_UNLOCKED;
 
-static long aboveEmpty(const Level &l) { return std::max(0L, l.emptyMm - l.mm); }
+static LevelCal calOf(const Level &l) {
+  taskENTER_CRITICAL(&calMux);
+  LevelCal c = l.cal;
+  taskEXIT_CRITICAL(&calMux);
+  return c;
+}
 
-// % full, -1 if no reading or the full level is not measured yet
+// cloudTask: new calibration from settings/levels; true if it changed
+bool setLevelCalibration(const LevelCal &aquarium, const LevelCal &foodCal) {
+  taskENTER_CRITICAL(&calMux);
+  bool changed = memcmp(&water.cal, &aquarium, sizeof(LevelCal)) || memcmp(&food.cal, &foodCal, sizeof(LevelCal));
+  water.cal = aquarium;
+  food.cal = foodCal;
+  taskEXIT_CRITICAL(&calMux);
+  return changed;
+}
+
+static long aboveEmpty(const Level &l) { return std::max(0L, calOf(l).emptyMm - l.mm); }
+
+// % full, -1 if no reading or not calibrated (no full level, or full >= empty)
 static int percent(const Level &l) {
-  if (l.mm <= 0 || l.fullMm <= 0 || l.fullMm >= l.emptyMm) return -1;
-  float p = (float)(l.emptyMm - l.mm) / (l.emptyMm - l.fullMm) * 100;
+  LevelCal c = calOf(l);
+  if (l.mm <= 0 || c.emptyMm <= 0 || c.fullMm <= 0 || c.fullMm >= c.emptyMm) return -1;
+  float p = (float)(c.emptyMm - l.mm) / (c.emptyMm - c.fullMm) * 100;
   return constrain((int)lroundf(p), 0, 100);
 }
 
@@ -169,26 +191,20 @@ static void uploadGatewayStatus() {
   doc["node"] = "gateway";
   doc["rssi"] = WiFi.RSSI();
   doc["uptime_s"] = millis() / 1000;
+  // Raw distance (for calibrating), height above empty, % only when calibrated
   if (water.mm > 0) {
-    doc["distance_mm"]    = water.mm;
+    doc["water_dist_mm"]  = water.mm;
     doc["water_level_mm"] = aboveEmpty(water);
-    if (percent(water) >= 0) doc["water_pct"] = percent(water);
+    int pct = percent(water);
+    if (pct >= 0) doc["water_level_pct"] = pct;
   }
   if (food.mm > 0) {
-    doc["food_mm"]       = food.mm;
+    doc["food_dist_mm"]  = food.mm;
     doc["food_level_mm"] = aboveEmpty(food);
+    int pct = percent(food);
+    if (pct >= 0) doc["food_level_pct"] = pct;
   }
   cloudWrite("PUT", "latest/gateway", doc);
-
-  // tanks/food: PATCH leaves tanks/fresh + tanks/waste alone; null removes a stale %
-  if (food.mm > 0) {
-    JsonDocument t;
-    if (percent(food) >= 0) t["food"] = percent(food);
-    else                    t["food"] = nullptr;
-    String body;
-    serializeJson(t, body);
-    queueRequest("PATCH", "tanks", body);
-  }
 }
 
 // ---------- sensorTask (priority 2) ----------

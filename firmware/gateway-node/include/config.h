@@ -47,13 +47,16 @@ constexpr int FEEDER_PAUSE_MS     = 300;   // between portions
 constexpr int FEEDER_MAX_PORTIONS = 5;
 
 // ---------- Water / food level (HC-SR04 distance to the surface, mm) ----------
-// FULL = 0: not measured yet, so no % and no "low" alert, only mm above empty.
-constexpr long FOOD_EMPTY_MM     = 150;   // TODO: measure
+// Calibrated on the dashboard (Tanks card -> Calibrate) into settings/levels. These are
+// only the defaults while settings/levels is missing. FULL = 0: not calibrated, so no %
+// and no "low" alert, only mm above empty.
+constexpr long FOOD_EMPTY_MM     = 150;
 constexpr long FOOD_FULL_MM      = 0;
 constexpr int  FOOD_LOW_PCT      = 20;    // = FOOD_LOW_PCT in dashboard config.ts
-constexpr long AQUARIUM_EMPTY_MM = 300;   // TODO: measure
+constexpr long AQUARIUM_EMPTY_MM = 300;
 constexpr long AQUARIUM_FULL_MM  = 0;
-constexpr int  AQUARIUM_LOW_PCT  = 60;
+constexpr int  AQUARIUM_LOW_PCT  = 60;    // = AQUARIUM_LOW_PCT in dashboard config.ts
+constexpr uint32_t LEVELS_POLL_MS = 10000;   // read settings/levels this often
 constexpr int  LEVEL_HYST_PCT    = 10;    // must rise this far above "low" before "back to normal"
 
 // ---------- Water quality alerts (keep lo/hi = METRICS in dashboard config.ts) ----------

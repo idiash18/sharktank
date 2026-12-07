@@ -242,6 +242,20 @@ static void checkFeedSchedule() {
   }
 }
 
+// settings/levels = {aquarium: {empty_mm, full_mm}, food: {...}} from the dashboard's
+// "Calibrate". A failed read keeps the last values; a missing entry uses config.h defaults.
+static void pollLevels() {
+  String body;
+  if (firebaseSend("GET", "settings/levels", "", &body) != 200) return;
+  JsonDocument doc;
+  if (deserializeJson(doc, body)) return;   // "null" -> empty doc -> defaults
+  LevelCal aq   = {doc["aquarium"]["empty_mm"] | AQUARIUM_EMPTY_MM, doc["aquarium"]["full_mm"] | AQUARIUM_FULL_MM};
+  LevelCal food = {doc["food"]["empty_mm"] | FOOD_EMPTY_MM, doc["food"]["full_mm"] | FOOD_FULL_MM};
+  if (setLevelCalibration(aq, food))
+    logLine("LEVEL", "calibration: aquarium empty %ld full %ld, food empty %ld full %ld mm",
+            aq.emptyMm, aq.fullMm, food.emptyMm, food.fullMm);
+}
+
 // ---------- cloudTask (priority 1) ----------
 // Urgent jobs first, then normal jobs, then stored readings (E4) when nothing else waits;
 // the polls run on their own timers in between.
@@ -254,7 +268,8 @@ static void runJob(CloudJob &j) {
 }
 
 void cloudTask(void *) {
-  uint32_t lastControl = 0, lastCommands = 0, lastSchedule = 0;
+  uint32_t lastControl = 0, lastCommands = 0, lastSchedule = 0, lastLevels = 0;
+  bool levelsRead = false;   // read settings/levels right away at boot
   for (;;) {
     if (cloudCameBack) {
       cloudCameBack = false;
@@ -278,5 +293,6 @@ void cloudTask(void *) {
     if (now - lastControl  >= CONTROL_POLL_MS)       { lastControl  = now; pollControl(); }
     if (now - lastCommands >= COMMAND_POLL_MS)       { lastCommands = now; pollCommands(); }
     if (now - lastSchedule >= FEED_SCHEDULE_POLL_MS) { lastSchedule = now; checkFeedSchedule(); }
+    if (!levelsRead || now - lastLevels >= LEVELS_POLL_MS) { levelsRead = true; lastLevels = now; pollLevels(); }
   }
 }
