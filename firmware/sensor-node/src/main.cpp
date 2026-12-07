@@ -1,6 +1,4 @@
 #include <Arduino.h>
-#include <OneWire.h>
-#include <DallasTemperature.h>
 #include <WiFi.h>
 #include <esp_now.h>
 #include <esp_wifi.h>
@@ -16,10 +14,10 @@ const uint32_t SEND_INTERVAL_MS = 5000;   // gateway uploads every message to Fi
 const int PH_PIN        = 34;
 const int TURBIDITY_PIN = 35;
 const int TDS_PIN       = 32;
-const int ONE_WIRE_PIN  = 4;    // D4 / GPIO4
 
 const float VREF = 3.3;
 const int WINDOW_SIZE = 5;      // moving average for turbidity + TDS
+const float TDS_REF_TEMP_C = 25.0;   // no water temp sensor on this node: TDS uses a fixed 25 °C
 
 // ---------------- pH calibration (3 points, from ph.cpp) ----------------
 const float PH4 = 4.01, R4 = 3493;
@@ -27,9 +25,6 @@ const float PH7 = 6.86, R7 = 2799;
 const float PH9 = 9.18, R9 = 2311;
 
 // ---------------- State ----------------
-OneWire oneWire(ONE_WIRE_PIN);
-DallasTemperature sensors(&oneWire);
-
 float turbidity_values[WINDOW_SIZE];
 float tds_values[WINDOW_SIZE];
 
@@ -166,14 +161,6 @@ void setup() {
   pinMode(TURBIDITY_PIN, INPUT);
   pinMode(TDS_PIN, INPUT);
 
-  pinMode(ONE_WIRE_PIN, INPUT_PULLUP);
-  sensors.begin();
-  int n = sensors.getDeviceCount();
-  Serial.printf("พบเซนเซอร์ DS18B20 %d ตัว\n", n);
-  if (n == 0) {
-    Serial.println("ไม่พบเซนเซอร์: เช็กสายเหลือง->D4, ตัวต้านทาน 4.7k, สายแดง->3V3");
-  }
-
   // Pre-fill the moving-average windows so the first readings aren't dragged toward 0
   float t0 = analogRead(TURBIDITY_PIN);
   float d0 = analogRead(TDS_PIN);
@@ -191,12 +178,11 @@ void loop() {
   r.seq = seq++;
   r.uptimeMs = millis();
 
-  // ---- Water temperature (read first: TDS needs it) ----
-  sensors.requestTemperatures();
-  float tempC = sensors.getTempCByIndex(0);
-  bool tempOk = !(tempC == DEVICE_DISCONNECTED_C || tempC == 85.0);
-  if (!tempOk) r.flags |= FLAG_TEMP_FAIL;
-  r.waterTempC = tempC;
+  // ---- Water temperature: not on this node ----
+  // message.h must match the gateway, so the field stays; FLAG_TEMP_FAIL tells
+  // the gateway to leave water_temp out of Firebase.
+  r.waterTempC = NAN;
+  r.flags |= FLAG_TEMP_FAIL;
 
   // ---- pH ----
   float phRaw = readPhRaw();
@@ -216,13 +202,10 @@ void loop() {
   // ---- TDS ----
   float tdsAvg = pushAndAverage(tds_values, analogRead(TDS_PIN));
   r.tdsVolt = tdsAvg / 4095.0 * VREF;
-  r.tdsPpm = voltageToTDS(r.tdsVolt, tempOk ? tempC : 25.0);
+  r.tdsPpm = voltageToTDS(r.tdsVolt, TDS_REF_TEMP_C);
 
   // ---- Print ----
   Serial.println("----------------------------------------");
-  if (tempOk) Serial.printf("Temp      : %.2f °C\n", r.waterTempC);
-  else        Serial.printf("Temp      : ERROR (%.0f) เช็กสาย D4 / ตัวต้านทาน 4.7k\n", tempC);
-
   if (r.flags & FLAG_PH_FAIL) Serial.printf("pH        : เกินช่วงวัด (raw %.0f)\n", phRaw);
   else                        Serial.printf("pH        : %.2f   (raw %.0f)\n", r.ph, phRaw);
 
