@@ -500,27 +500,58 @@ float voltageToTDS(float voltage, float tempC) {
 
 // ---------- Sensor calibration from the dashboard (settings/calibration) ----------
 // The dashboard (Water quality -> Calibrate) saves:
-//   ph:        {points: [{v, ph}, ...]}  module voltage (ph_v) measured in a buffer of known pH
-//   tds:       {k}                       scale factor: tds = uncalibrated tds * k
-//   turbidity: {clear_v}                 module voltage (turb_v) in clear water = 0 NTU
+//   ph:        {points: [{v, ph}, ...]}   module voltage (ph_v) measured in a buffer of known pH
+//   tds:       {k}                        scale factor: tds = uncalibrated tds * k
+//   turbidity: {points: [{v, ntu}, ...]}  module voltage (turb_v) in water of known NTU
+//              (old format {clear_v} still works: it is the point {v: clear_v, ntu: 0})
 // cloudTask reads it every CALIB_POLL_MS and keeps the last good copy; rxTask applies it in
 // handleReading(), so latest/, readings/ (the AI's history) and the alerts all get the
 // calibrated values. Missing calibration = the node's values unchanged.
 const uint32_t CALIB_POLL_MS = 10000;
-const int      PH_MAX_POINTS = 6;
+const int      CAL_MAX_POINTS = 6;
 
 // The node's default curves (same constants as firmware/sensor-node/src/main.cpp)
 const float DEF_PH4 = 4.01, DEF_V4 = 2.815;
 const float DEF_PH7 = 6.86, DEF_V7 = 2.256;
 const float DEF_PH9 = 9.18, DEF_V9 = 1.862;
 const float DEF_TURB_CLEAR_V = 4.2;   // the standard turbidity curve gives 0 NTU from here up
+const float TURB_MAX_V = 2.5;         // ... and its maximum (3000 NTU) from here down
+
+// Calibration points (x = voltage, y = value), sorted by voltage
+struct CalPoints {
+  int   n = 0;
+  float v[CAL_MAX_POINTS], y[CAL_MAX_POINTS];
+
+  // Ignores bad values, a duplicate voltage (no slope) and points beyond CAL_MAX_POINTS
+  void add(float volt, float val, float lo, float hi) {
+    if (!isfinite(volt) || !isfinite(val) || volt <= 0 || val < lo || val > hi || n >= CAL_MAX_POINTS) return;
+    for (int k = 0; k < n; k++) if (fabsf(v[k] - volt) < 0.001f) return;
+    v[n] = volt;
+    y[n] = val;
+    n++;
+  }
+  void sort() {
+    for (int a = 0; a < n; a++)
+      for (int b = a + 1; b < n; b++)
+        if (v[b] < v[a]) { std::swap(v[a], v[b]); std::swap(y[a], y[b]); }
+  }
+  // 2+ points: straight lines between neighbours; outside the range the nearest line is extended
+  float interpolate(float x) const {
+    int i = 0;
+    while (i < n - 2 && x > v[i + 1]) i++;
+    return y[i] + (y[i + 1] - y[i]) / (v[i + 1] - v[i]) * (x - v[i]);
+  }
+  bool operator!=(const CalPoints &o) const {
+    if (n != o.n) return true;
+    for (int k = 0; k < n; k++) if (v[k] != o.v[k] || y[k] != o.y[k]) return true;
+    return false;
+  }
+};
 
 struct Calib {
-  int   phN = 0;                 // saved pH points, sorted by voltage
-  float phV[PH_MAX_POINTS], phVal[PH_MAX_POINTS];
-  float tdsK = 1;                // 1 = not calibrated
-  bool  hasClearV = false;
-  float clearV = DEF_TURB_CLEAR_V;
+  CalPoints ph;
+  float     tdsK = 1;   // 1 = not calibrated
+  CalPoints turb;
 };
 Calib calib;                     // written by cloudTask, read by rxTask: copied under calibMux
 portMUX_TYPE calibMux = portMUX_INITIALIZER_UNLOCKED;
@@ -530,19 +561,43 @@ float defaultPH(float v) {
   return DEF_PH7 + (DEF_PH9 - DEF_PH7) / (DEF_V9 - DEF_V7) * (v - DEF_V7);                    // alkaline side
 }
 
-// 1 point: default slope, shifted so that point is exact.
-// 2+ points: straight lines between neighbouring points, the end lines extended.
-float calibratedPH(const Calib &c, float v) {
-  if (c.phN == 1) return defaultPH(v) + (c.phVal[0] - defaultPH(c.phV[0]));
-  int i = 0;
-  while (i < c.phN - 2 && v > c.phV[i + 1]) i++;   // segment [i, i+1] (sorted by voltage, low first)
-  return c.phVal[i] + (c.phVal[i + 1] - c.phVal[i]) / (c.phV[i + 1] - c.phV[i]) * (v - c.phV[i]);
+// 1 point: default slope, shifted so that point is exact. 2+ points: piecewise-linear.
+float calibratedPH(const CalPoints &p, float v) {
+  if (p.n == 1) return defaultPH(v) + (p.y[0] - defaultPH(p.v[0]));
+  return p.interpolate(v);
 }
 
+// The node's standard (DFRobot) turbidity curve
 float standardNTU(float v) {
-  if (v < 2.5) return 3000.0;
+  if (v < TURB_MAX_V) return 3000.0;
   if (v >= DEF_TURB_CLEAR_V) return 0.0;
   return -1120.4 * v * v + 5742.3 * v - 4352.9;
+}
+
+// The voltage at which the standard curve gives `ntu` (inverse of standardNTU)
+float standardVoltFor(float ntu) {
+  if (ntu <= 0) return DEF_TURB_CLEAR_V;
+  if (ntu >= 3000) return TURB_MAX_V;
+  // -1120.4 v^2 + 5742.3 v - (4352.9 + ntu) = 0, the larger root is on the curve's falling side
+  float a = -1120.4, b = 5742.3, c = -4352.9 - ntu;
+  float d = b * b - 4 * a * c;
+  if (d < 0) return TURB_MAX_V;
+  return constrain((-b - sqrtf(d)) / (2 * a), TURB_MAX_V, DEF_TURB_CLEAR_V);
+}
+
+// 1 point: the standard curve's shape, shifted along the voltage axis so that v gives ntu
+// (for {clear_v, 0} this is the same as the old clear_v calibration).
+// 2+ points: piecewise-linear. Never below 0.
+float calibratedNTU(const CalPoints &p, float v) {
+  float ntu = p.n == 1 ? standardNTU(v - (p.v[0] - standardVoltFor(p.y[0]))) : p.interpolate(v);
+  return max(0.0f, ntu);
+}
+
+// Points stored as an array, or as an object if Firebase kept them with gaps
+template <typename F>
+void forEachPoint(JsonVariantConst pts, F f) {
+  if (pts.is<JsonArrayConst>())       for (JsonVariantConst p : pts.as<JsonArrayConst>()) f(p);
+  else if (pts.is<JsonObjectConst>()) for (JsonPairConst kv : pts.as<JsonObjectConst>()) f(kv.value());
 }
 
 // cloudTask: read settings/calibration. A failed read keeps the last good copy.
@@ -554,34 +609,22 @@ void pollCalibration() {
   if (deserializeJson(doc, body)) return;   // "null" -> empty doc -> defaults
 
   Calib c;
-  // pH points: an array, or an object if Firebase stored it with gaps
-  auto addPoint = [&](JsonVariantConst p) {
-    float v = p["v"] | NAN, ph = p["ph"] | NAN;
-    if (!isfinite(v) || !isfinite(ph) || v <= 0 || ph < 0 || ph > 14 || c.phN >= PH_MAX_POINTS) return;
-    for (int k = 0; k < c.phN; k++) if (fabsf(c.phV[k] - v) < 0.001f) return;   // same voltage twice: no slope
-    c.phV[c.phN] = v;
-    c.phVal[c.phN] = ph;
-    c.phN++;
-  };
-  JsonVariantConst pts = doc["ph"]["points"];
-  if (pts.is<JsonArrayConst>())       for (JsonVariantConst p : pts.as<JsonArrayConst>()) addPoint(p);
-  else if (pts.is<JsonObjectConst>()) for (JsonPairConst kv : pts.as<JsonObjectConst>()) addPoint(kv.value());
-  for (int a = 0; a < c.phN; a++)     // sort by voltage
-    for (int b = a + 1; b < c.phN; b++)
-      if (c.phV[b] < c.phV[a]) { std::swap(c.phV[a], c.phV[b]); std::swap(c.phVal[a], c.phVal[b]); }
+  forEachPoint(doc["ph"]["points"], [&](JsonVariantConst p) { c.ph.add(p["v"] | NAN, p["ph"] | NAN, 0, 14); });
+  c.ph.sort();
 
   float k = doc["tds"]["k"] | 1.0f;
   c.tdsK = (isfinite(k) && k > 0.05f && k < 20) ? k : 1;
-  float cv = doc["turbidity"]["clear_v"] | NAN;
-  if (isfinite(cv) && cv > 0.5f && cv < 5.5f) { c.hasClearV = true; c.clearV = cv; }
+
+  JsonVariantConst turb = doc["turbidity"];
+  forEachPoint(turb["points"], [&](JsonVariantConst p) { c.turb.add(p["v"] | NAN, p["ntu"] | NAN, 0, 3000); });
+  if (c.turb.n == 0) c.turb.add(turb["clear_v"] | NAN, 0, 0, 3000);   // old format
+  c.turb.sort();
 
   taskENTER_CRITICAL(&calibMux);
-  bool changed = c.phN != calib.phN || c.tdsK != calib.tdsK || c.hasClearV != calib.hasClearV || c.clearV != calib.clearV;
-  for (int a = 0; !changed && a < c.phN; a++) changed = c.phV[a] != calib.phV[a] || c.phVal[a] != calib.phVal[a];
+  bool changed = c.ph != calib.ph || c.tdsK != calib.tdsK || c.turb != calib.turb;
   calib = c;
   taskEXIT_CRITICAL(&calibMux);
-  if (changed) Serial.printf(" CALIB    : pH %d point(s), TDS k %.3f, turbidity clear %s%.3f V\n",
-                             c.phN, c.tdsK, c.hasClearV ? "" : "(default) ", c.clearV);
+  if (changed) Serial.printf(" CALIB    : pH %d point(s), TDS k %.3f, turbidity %d point(s)\n", c.ph.n, c.tdsK, c.turb.n);
 }
 
 // rxTask: apply the calibration to one reading (sensors with a fault flag are left alone)
@@ -591,10 +634,9 @@ void applyCalibration(NodeReading &r) {
   c = calib;
   taskEXIT_CRITICAL(&calibMux);
 
-  if (!(r.flags & FLAG_PH_FAIL) && c.phN > 0) r.ph = calibratedPH(c, r.phVolt);
+  if (!(r.flags & FLAG_PH_FAIL) && c.ph.n > 0) r.ph = calibratedPH(c.ph, r.phVolt);
   if (!(r.flags & FLAG_TDS_FAIL)) r.tdsPpm = max(0.0f, r.tdsPpm * c.tdsK);
-  if (!(r.flags & FLAG_TURB_FAIL) && c.hasClearV)
-    r.turbidityNtu = max(0.0f, standardNTU(r.turbVolt - (c.clearV - DEF_TURB_CLEAR_V)));
+  if (!(r.flags & FLAG_TURB_FAIL) && c.turb.n > 0) r.turbidityNtu = calibratedNTU(c.turb, r.turbVolt);
 }
 
 // ---------- Ultrasonic level sensors (HC-SR04) - sensorTask ----------

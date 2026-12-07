@@ -262,7 +262,12 @@ export interface PhPoint {
 export interface CalibrationSettings {
   ph?: { points?: PhPoint[] | Record<string, PhPoint>; ts?: number };
   tds?: { k?: number; ts?: number };
-  turbidity?: { clear_v?: number; ts?: number };
+  // clear_v: old format, read as the point {v: clear_v, ntu: 0}
+  turbidity?: { points?: TurbPoint[] | Record<string, TurbPoint>; clear_v?: number; ts?: number };
+}
+export interface TurbPoint {
+  v: number; // turb_v (module volts) measured in the sample
+  ntu: number; // the sample's real turbidity
 }
 export type CalSensor = keyof CalibrationSettings;
 
@@ -285,8 +290,21 @@ export async function setTdsK(k: number) {
   await set(ref(db, "settings/calibration/tds"), { k: Math.round(k * 10000) / 10000, ts: serverTimestamp() });
 }
 
-export async function setTurbClearV(v: number) {
-  await set(ref(db, "settings/calibration/turbidity"), { clear_v: Math.round(v * 1000) / 1000, ts: serverTimestamp() });
+export function turbPoints(c: CalibrationSettings | null | undefined): TurbPoint[] {
+  const t = c?.turbidity;
+  const p = t?.points;
+  if (!p) return typeof t?.clear_v === "number" ? [{ v: t.clear_v, ntu: 0 }] : [];
+  return (Array.isArray(p) ? p : Object.values(p)).filter(
+    (x) => x && typeof x.v === "number" && typeof x.ntu === "number",
+  );
+}
+
+/** Replaces settings/calibration/turbidity (also drops the old clear_v). */
+export async function saveTurbPoints(points: TurbPoint[]) {
+  const clean = [...points]
+    .sort((a, b) => a.ntu - b.ntu)
+    .map((p) => ({ v: Math.round(p.v * 1000) / 1000, ntu: Math.round(p.ntu * 10) / 10 }));
+  await set(ref(db, "settings/calibration/turbidity"), clean.length ? { points: clean, ts: serverTimestamp() } : null);
 }
 
 /** Back to the node's default curve. TDS keeps k = 1 (no date = not calibrated). */

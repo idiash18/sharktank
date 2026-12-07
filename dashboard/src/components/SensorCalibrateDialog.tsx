@@ -5,8 +5,9 @@ import {
   phPoints,
   resetCalibration,
   savePhPoints,
+  saveTurbPoints,
   setTdsK,
-  setTurbClearV,
+  turbPoints,
   type CalibrationSettings,
   type CalSensor,
   type NodeLatest,
@@ -18,8 +19,7 @@ import { Button, Modal } from "./ui";
 // the gateway reads them within ~10 s and uses them for everything it uploads.
 
 const PH_BUFFERS = [4.01, 6.86, 9.18];
-const PH_MAX_POINTS = 6; // same as PH_MAX_POINTS in the gateway
-const DEFAULT_CLEAR_V = 4.2; // DEF_TURB_CLEAR_V in the gateway
+const MAX_POINTS = 6; // same as CAL_MAX_POINTS in the gateway
 
 const INFO: Record<CalSensor, { title: string; volt: "ph_v" | "tds_v" | "turb_v"; value: "ph" | "tds" | "turbidity"; ok: "ph_ok" | "tds_ok" | "turb_ok"; unit: string; decimals: number }> = {
   ph: { title: "Calibrate pH", volt: "ph_v", value: "ph", ok: "ph_ok", unit: "", decimals: 2 },
@@ -53,6 +53,7 @@ export default function SensorCalibrateDialog({ sensor, node, live, cal, onClose
   const [saved, setSaved] = useState("");
   const [customPh, setCustomPh] = useState("");
   const [refPpm, setRefPpm] = useState("");
+  const [customNtu, setCustomNtu] = useState("");
 
   async function run(fn: () => Promise<void>, msg: string) {
     setBusy(true);
@@ -76,7 +77,7 @@ export default function SensorCalibrateDialog({ sensor, node, live, cal, onClose
     const others = points.filter((p) => Math.abs(p.ph - ph) >= 0.005); // replaces a point with the same pH
     const clash = others.find((p) => Math.abs(p.v - volt!) < 0.001);
     if (clash) return setError(`Same voltage as the pH ${clash.ph} point – rinse the probe and wait for the reading to settle.`);
-    if (others.length >= PH_MAX_POINTS) return setError(`At most ${PH_MAX_POINTS} points – delete one first.`);
+    if (others.length >= MAX_POINTS) return setError(`At most ${MAX_POINTS} points – delete one first.`);
     run(() => savePhPoints([...others, { v: volt!, ph }]), `Saved ${volt!.toFixed(3)} V = pH ${ph}`);
   }
 
@@ -94,10 +95,15 @@ export default function SensorCalibrateDialog({ sensor, node, live, cal, onClose
   }
 
   // ---- Turbidity ----
-  const clearV = cal?.turbidity?.clear_v;
-  function setClear() {
+  const tPoints = turbPoints(cal).sort((a, b) => a.ntu - b.ntu);
+  function setTurb(ntu: number) {
     if (!hasVolt || blocked) return setError(blocked);
-    run(() => setTurbClearV(volt!), `Saved clear water = ${volt!.toFixed(3)} V`);
+    if (!Number.isFinite(ntu) || ntu < 0 || ntu > 3000) return setError("NTU must be between 0 and 3000.");
+    const others = tPoints.filter((p) => Math.abs(p.ntu - ntu) >= 0.05); // replaces a point with the same NTU
+    const clash = others.find((p) => Math.abs(p.v - volt!) < 0.001);
+    if (clash) return setError(`Same voltage as the ${clash.ntu} NTU point – wait for the reading to settle.`);
+    if (others.length >= MAX_POINTS) return setError(`At most ${MAX_POINTS} points – delete one first.`);
+    run(() => saveTurbPoints([...others, { v: volt!, ntu }]), `Saved ${volt!.toFixed(3)} V = ${ntu} NTU`);
   }
 
   return (
@@ -195,12 +201,55 @@ export default function SensorCalibrateDialog({ sensor, node, live, cal, onClose
       {sensor === "turbidity" && (
         <>
           <p className="mt-4">
-            Put the probe in clear water, wait until the voltage is steady, then press the button. Clear water now:{" "}
-            {clearV !== undefined ? `${clearV.toFixed(3)} V (calibrated)` : `${DEFAULT_CLEAR_V} V (default)`}.
+            Put the probe in water of known turbidity, wait until the voltage is steady, then save it. Clear water
+            is 0 NTU.
           </p>
-          <Button className="mt-2" variant="primary" disabled={busy || !!blocked} onClick={setClear}>
+          <Button className="mt-2" variant="primary" disabled={busy || !!blocked} onClick={() => setTurb(0)}>
             Set as clear water (0 NTU)
           </Button>
+          <form
+            className="mt-2 flex items-center gap-2"
+            onSubmit={(e) => {
+              e.preventDefault();
+              setTurb(Number(customNtu));
+            }}
+          >
+            <span className="text-slate-600">Set current as</span>
+            <input
+              type="number"
+              step="0.1"
+              min={0}
+              max={3000}
+              value={customNtu}
+              onChange={(e) => setCustomNtu(e.target.value)}
+              className="w-24 rounded-lg border border-slate-300 px-2.5 py-1.5 text-sm tabular-nums text-slate-900"
+            />
+            <span className="text-slate-600">NTU</span>
+            <Button type="submit" disabled={busy || !!blocked || !customNtu}>Set</Button>
+          </form>
+          <p className="mt-4 text-xs font-semibold tracking-wider text-slate-500">SAVED POINTS</p>
+          {tPoints.length === 0 ? (
+            <p className="mt-1 text-slate-400">None – using the default curve.</p>
+          ) : (
+            <ul className="mt-1 space-y-1">
+              {tPoints.map((p) => (
+                <li key={p.ntu} className="flex items-center justify-between rounded-lg bg-white px-3 py-1.5 ring-1 ring-slate-200">
+                  <span className="tabular-nums">{p.ntu} NTU = {p.v.toFixed(3)} V</span>
+                  <button
+                    type="button"
+                    disabled={busy}
+                    onClick={() => run(() => saveTurbPoints(tPoints.filter((x) => x !== p)), `Deleted ${p.ntu} NTU`)}
+                    className="text-xs text-slate-400 hover:text-rose-600"
+                  >
+                    Delete
+                  </button>
+                </li>
+              ))}
+            </ul>
+          )}
+          {tPoints.length === 1 && (
+            <p className="mt-1 text-xs text-slate-500">1 point: the standard curve is shifted to match it.</p>
+          )}
         </>
       )}
 
