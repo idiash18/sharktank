@@ -8,7 +8,7 @@
 // MAC of the gateway board: it prints "MAC  xx:xx:xx:xx:xx:xx" on its serial monitor at boot.
 uint8_t GATEWAY_MAC[] = {0xB4, 0xBF, 0xE9, 0x33, 0x0A, 0x4C};   // gateway B4:BF:E9:33:0A:4C
 const char *NODE_ID = "node1";
-const uint32_t SEND_INTERVAL_MS = 5000;   // gateway uploads every message to Firebase, so don't flood it
+const uint32_t SEND_INTERVAL_MS = 2000;   // gateway uploads every message (1 request each), 2 s keeps its queue easy
 
 // ---------------- Pins ----------------
 const int PH_PIN        = 34;

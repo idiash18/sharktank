@@ -14,10 +14,8 @@ static float    waterTempC  = NAN;   // guarded by tempMutex
 static uint32_t waterTempAt = 0;
 constexpr uint32_t TEMP_CONVERT_MS = 800;   // 12-bit conversion takes 750 ms
 
+// Call TEMP_CONVERT_MS after tempSensor.requestTemperatures()
 static void readWaterTemp() {
-  tempSensor.requestTemperatures();
-  vTaskDelay(pdMS_TO_TICKS(TEMP_CONVERT_MS));   // sleep while it converts; other tasks run
-
   float t = tempSensor.getTempCByIndex(0);
   if (t == DEVICE_DISCONNECTED_C || t == 85.0) {   // -127 = no sensor, 85 = power-on value
     static uint32_t lastErr = 0;
@@ -106,18 +104,11 @@ static long sonarPingMm(const Sonar &s) {
   return mm < 20 ? -1 : mm;
 }
 
-// Median of 3 pings 60 ms apart, -1 if none came back
-static long sonarReadMm(const Sonar &s) {
-  long v[3];
-  int got = 0;
-  for (int i = 0; i < 3; i++) {
-    long mm = sonarPingMm(s);
-    if (mm > 0) v[got++] = mm;
-    vTaskDelay(pdMS_TO_TICKS(60));
-  }
-  if (got == 0) return -1;
-  std::sort(v, v + got);
-  return v[got / 2];
+// Median of the pings that came back, -1 if none
+static long median(long *v, int n) {
+  if (n == 0) return -1;
+  std::sort(v, v + n);
+  return v[n / 2];
 }
 
 // ---------- Levels ----------
@@ -170,19 +161,28 @@ static void checkLevel(Level &l) {
   int pct = percent(l);
   if (pct < 0) return;   // "low" needs a %
   int limit = l.low.active ? l.lowPct + LEVEL_HYST_PCT : l.lowPct;
-  int e = updateWatch(l.low, pct < limit, 2);
+  int e = updateWatch(l.low, pct < limit, LEVEL_CONFIRM);
   if (e == 0) return;
   char title[96];
   snprintf(title, sizeof(title), e > 0 ? l.lowFmt : l.okFmt, pct);
   raiseAlert(l.alertType, e > 0 ? l.alertLevel : "info", title, {{l.field, levelBar(pct)}});
 }
 
+// 3 pings per sonar, food and water taking turns PING_GAP_MS apart, so each sonar
+// still rests 2x PING_GAP_MS between its own pings (its old echoes die out). ~0.2-0.5 s.
 static void readLevels() {
-  food.mm  = sonarReadMm(foodSonar);
-  water.mm = sonarReadMm(waterSonar);
-  logLine("LEVEL", "food %ld mm  water %ld mm  (-1 = no echo)", food.mm, water.mm);
-  checkLevel(food);
-  checkLevel(water);
+  long f[3], w[3];
+  int nf = 0, nw = 0;
+  for (int i = 0; i < 3; i++) {
+    long mm = sonarPingMm(foodSonar);
+    if (mm > 0) f[nf++] = mm;
+    vTaskDelay(pdMS_TO_TICKS(PING_GAP_MS));
+    mm = sonarPingMm(waterSonar);
+    if (mm > 0) w[nw++] = mm;
+    vTaskDelay(pdMS_TO_TICKS(PING_GAP_MS));
+  }
+  food.mm  = median(f, nf);
+  water.mm = median(w, nw);
 }
 
 // Heartbeat: the dashboard shows "Gateway online" while latest/gateway.ts is < 30 s old
@@ -218,18 +218,34 @@ void sensorsSetup() {
   logLine("TEMP", "%d DS18B20 on D%d%s", n, PIN_WATER_TEMP, n == 0 ? "  <-- not found: check wiring + 4.7k" : "");
 }
 
-// Water temp about once a second; levels + heartbeat every GATEWAY_STATUS_MS
+// Every ~1 s: water temp + both levels. The sonars are pinged while the DS18B20 converts
+// (it needs 750 ms and the bus is idle meanwhile), so the levels cost no extra time.
+// Upload: at once when a level moved LEVEL_REPORT_MM (at most every LEVEL_REPORT_MIN_MS),
+// otherwise the heartbeat every GATEWAY_STATUS_MS.
 void sensorTask(void *) {
-  uint32_t lastStatus = 0;
+  uint32_t lastUpload = 0;
+  long sentFood = -2, sentWater = -2;   // values in the last upload
   bool first = true;
   for (;;) {
-    readWaterTemp();   // sleeps ~800 ms
-    if (first || millis() - lastStatus >= GATEWAY_STATUS_MS) {
+    uint32_t t0 = millis();
+    tempSensor.requestTemperatures();
+    readLevels();
+    uint32_t spent = millis() - t0;
+    if (spent < TEMP_CONVERT_MS) vTaskDelay(pdMS_TO_TICKS(TEMP_CONVERT_MS - spent));
+    readWaterTemp();
+    checkLevel(food);
+    checkLevel(water);
+
+    uint32_t since = millis() - lastUpload;
+    bool moved = labs(food.mm - sentFood) >= LEVEL_REPORT_MM || labs(water.mm - sentWater) >= LEVEL_REPORT_MM;
+    if (first || since >= GATEWAY_STATUS_MS || (moved && since >= LEVEL_REPORT_MIN_MS)) {
       first = false;
-      lastStatus = millis();
-      readLevels();
+      lastUpload = millis();
+      sentFood = food.mm;
+      sentWater = water.mm;
+      logLine("LEVEL", "food %ld mm  water %ld mm  (-1 = no echo)", food.mm, water.mm);
       uploadGatewayStatus();
     }
-    vTaskDelay(pdMS_TO_TICKS(200));
+    vTaskDelay(pdMS_TO_TICKS(150));
   }
 }

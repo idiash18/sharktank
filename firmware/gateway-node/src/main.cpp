@@ -14,7 +14,7 @@
 //  cloudTask     1    12288   the ONLY task using HTTPS (Firebase, Discord) cloud.cpp
 //  loopTask      1    8192    loop(): stats every 30 s                     main.cpp
 //
-//  Why: safety (4) must never wait for the network; node data (3) arrives every 5 s
+//  Why: safety (4) must never wait for the network; node data (3) arrives every 2 s
 //  and its queue must not overflow; gateway sensors (2) are slow anyway; each HTTPS
 //  call (1) blocks for 0.3-5 s, so everything else may preempt it.
 //  All tasks run on core 1; core 0 runs the Wi-Fi stack.

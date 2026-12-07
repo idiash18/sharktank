@@ -83,7 +83,7 @@ static void handleReading(NodeReading &r) {
           show(tdsOk, r.tdsPpm, 1, " ppm").c_str(), r.tdsVolt,
           (unsigned long)(s ? s->lost : 0), total ? 100.0 * s->lost / total : 0.0);
 
-  // ---- Upload: latest/ now, readings/ history (kept in flash if offline, E4) ----
+  // ---- Upload: latest/ + readings/ in one request by cloudTask (kept in flash if offline, E4) ----
   StoredReading rec = {};
   rec.tsMs = clockSynced() ? nowMs() : 0;
   rec.bootId = bootId;
@@ -98,10 +98,6 @@ static void handleReading(NodeReading &r) {
     rec.rx = s->received;
     rec.lost = s->lost;
   }
-
-  JsonDocument doc;
-  readingToJson(rec, doc.to<JsonObject>());
-  cloudWrite("PUT", String("latest/") + r.nodeId, doc);
 
   CloudJob *j = new CloudJob();
   j->kind = CloudJob::READING;

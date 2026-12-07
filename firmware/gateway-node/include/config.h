@@ -22,7 +22,7 @@ constexpr const char *DASHBOARD_URL        = "https://shark-tank-83aaf.web.app";
 constexpr bool        DISCORD_PING_ON_CRIT = false;     // true = critical alerts also ping @here
 
 // ---------- Timing (ms) ----------
-constexpr uint32_t GATEWAY_STATUS_MS     = 10000;   // levels + heartbeat (dashboard "online" window is 30 s)
+constexpr uint32_t GATEWAY_STATUS_MS     = 10000;   // heartbeat (levels go sooner when they move; dashboard online window 30 s)
 constexpr uint32_t NO_DATA_WARN_MS       = 15000;   // serial warning when the node is quiet
 constexpr uint32_t NODE_OFFLINE_MS       = 30000;   // "sensor node offline" alert
 constexpr uint32_t CONTROL_POLL_MS       = 1500;    // read control/ (pump switches, e-stop)
@@ -58,6 +58,10 @@ constexpr long AQUARIUM_FULL_MM  = 0;
 constexpr int  AQUARIUM_LOW_PCT  = 60;    // = AQUARIUM_LOW_PCT in dashboard config.ts
 constexpr uint32_t LEVELS_POLL_MS = 10000;   // read settings/levels this often
 constexpr int  LEVEL_HYST_PCT    = 10;    // must rise this far above "low" before "back to normal"
+constexpr uint8_t  LEVEL_CONFIRM       = 5;      // readings in a row (~1 s apart) before a low alert
+constexpr uint32_t PING_GAP_MS         = 30;     // between pings (food and water take turns)
+constexpr long     LEVEL_REPORT_MM     = 5;      // upload at once when a level moves this much
+constexpr uint32_t LEVEL_REPORT_MIN_MS = 2000;   // ...but not more often than this
 
 // ---------- Water quality alerts (keep lo/hi = METRICS in dashboard config.ts) ----------
 // margin: once alerting, the value must be this far back inside before "back to normal".
@@ -67,8 +71,8 @@ constexpr Range PH_RANGE   = {"pH",         6.5, 7.5, 0.15, "",     2};
 constexpr Range TDS_RANGE  = {"TDS",        0,   400, 20,   " ppm", 0};
 constexpr Range TURB_RANGE = {"Turbidity",  0,   10,  1,    " NTU", 1};
 constexpr Range TEMP_RANGE = {"Water temp", 24,  28,  0.3,  " C",   1};
-constexpr uint8_t QUALITY_CONFIRM = 3;   // readings in a row (5 s apart) before alerting / clearing
+constexpr uint8_t QUALITY_CONFIRM = 5;   // readings in a row (2 s apart, ~10 s) before alerting / clearing
 
 // ---------- E4: flash buffer for readings taken while the cloud is down ----------
-constexpr uint32_t BUFFER_MAX   = 4320;   // 6 h at one reading per 5 s (~310 KB of 1.4 MB)
+constexpr uint32_t BUFFER_MAX   = 10800;  // 6 h at one reading per 2 s (~780 KB of 1.4 MB)
 constexpr uint32_t BUFFER_BATCH = 20;     // stored readings per upload request

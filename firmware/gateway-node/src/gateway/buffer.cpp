@@ -113,20 +113,40 @@ void readingToJson(const StoredReading &s, JsonObject o) {
 // Network failure or server error: worth trying again. 4xx errors never fix themselves.
 static bool retryLater(int code) { return code == CLOUD_OFFLINE || code < 0 || code >= 500; }
 
-// A new reading for readings/{node}; stored in flash if it can't go up now
+// readings/{node}/{key}: the same reading always gets the same key (no duplicates on retry)
+static String historyPath(const StoredReading &rec, uint64_t ts) {
+  uint64_t seed = ((uint64_t)rec.bootId << 32) ^ rec.seq ^ ((uint64_t)rec.capturedMs << 16);
+  return String(rec.node) + "/" + pushIdFor(ts, seed);
+}
+
+// A new reading: latest/{node} (what the dashboard shows now) and readings/{node} (history)
+// in ONE multi-path PATCH. Stored in flash if it can't go up now (latest is not stored).
 void uploadReading(StoredReading &rec) {
   if (!rec.tsMs) rec.tsMs = readingTs(rec);   // fix the time while still in the same boot
   JsonDocument doc;
-  readingToJson(rec, doc.to<JsonObject>());
-  if (rec.tsMs) doc["ts"] = rec.tsMs;
-  else          doc["ts"][".sv"] = "timestamp";
+  JsonObject latest = doc[String("latest/") + rec.node].to<JsonObject>();
+  readingToJson(rec, latest);
+  latest["ts"][".sv"] = "timestamp";
+  if (rec.tsMs) {
+    JsonObject h = doc["readings/" + historyPath(rec, rec.tsMs)].to<JsonObject>();
+    readingToJson(rec, h);
+    h["ts"] = rec.tsMs;
+  }
   String json;
   serializeJson(doc, json);
+  int code = firebaseSend("PATCH", "", json);   // "" = database root
 
-  int code = firebaseSend("POST", String("readings/") + rec.node, json);
+  if (code == 200 && !rec.tsMs) {   // clock not set yet: history gets the server's time
+    JsonDocument hist;
+    readingToJson(rec, hist.to<JsonObject>());
+    hist["ts"][".sv"] = "timestamp";
+    json = "";
+    serializeJson(hist, json);
+    code = firebaseSend("POST", String("readings/") + rec.node, json);
+  }
   if (code == 200) return;
   if (retryLater(code)) bufferAppend(rec);
-  else logLine("FIREBASE", "POST readings/%s failed (%s), not stored", rec.node, httpText(code).c_str());
+  else logLine("FIREBASE", "reading %s #%lu failed (%s), not stored", rec.node, (unsigned long)rec.seq, httpText(code).c_str());
 }
 
 // Upload the next BUFFER_BATCH stored readings in one multi-path PATCH on readings/
@@ -148,8 +168,7 @@ void bufferFlush() {
     uint64_t ts = readingTs(rec);
     bool unknown = ts == 0;
     if (unknown) ts = nowMs();
-    uint64_t seed = ((uint64_t)rec.bootId << 32) ^ rec.seq ^ ((uint64_t)rec.capturedMs << 16);
-    JsonObject o = batch[String(rec.node) + "/" + pushIdFor(ts, seed)].to<JsonObject>();
+    JsonObject o = batch[historyPath(rec, ts)].to<JsonObject>();
     readingToJson(rec, o);
     o["ts"] = ts;
     o["buffered"] = true;   // uploaded late, from flash
