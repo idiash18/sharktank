@@ -498,6 +498,105 @@ float voltageToTDS(float voltage, float tempC) {
   return tds < 0 ? 0 : tds;
 }
 
+// ---------- Sensor calibration from the dashboard (settings/calibration) ----------
+// The dashboard (Water quality -> Calibrate) saves:
+//   ph:        {points: [{v, ph}, ...]}  module voltage (ph_v) measured in a buffer of known pH
+//   tds:       {k}                       scale factor: tds = uncalibrated tds * k
+//   turbidity: {clear_v}                 module voltage (turb_v) in clear water = 0 NTU
+// cloudTask reads it every CALIB_POLL_MS and keeps the last good copy; rxTask applies it in
+// handleReading(), so latest/, readings/ (the AI's history) and the alerts all get the
+// calibrated values. Missing calibration = the node's values unchanged.
+const uint32_t CALIB_POLL_MS = 10000;
+const int      PH_MAX_POINTS = 6;
+
+// The node's default curves (same constants as firmware/sensor-node/src/main.cpp)
+const float DEF_PH4 = 4.01, DEF_V4 = 2.815;
+const float DEF_PH7 = 6.86, DEF_V7 = 2.256;
+const float DEF_PH9 = 9.18, DEF_V9 = 1.862;
+const float DEF_TURB_CLEAR_V = 4.2;   // the standard turbidity curve gives 0 NTU from here up
+
+struct Calib {
+  int   phN = 0;                 // saved pH points, sorted by voltage
+  float phV[PH_MAX_POINTS], phVal[PH_MAX_POINTS];
+  float tdsK = 1;                // 1 = not calibrated
+  bool  hasClearV = false;
+  float clearV = DEF_TURB_CLEAR_V;
+};
+Calib calib;                     // written by cloudTask, read by rxTask: copied under calibMux
+portMUX_TYPE calibMux = portMUX_INITIALIZER_UNLOCKED;
+
+float defaultPH(float v) {
+  if (v >= DEF_V7) return DEF_PH7 + (DEF_PH7 - DEF_PH4) / (DEF_V7 - DEF_V4) * (v - DEF_V7);   // acid side
+  return DEF_PH7 + (DEF_PH9 - DEF_PH7) / (DEF_V9 - DEF_V7) * (v - DEF_V7);                    // alkaline side
+}
+
+// 1 point: default slope, shifted so that point is exact.
+// 2+ points: straight lines between neighbouring points, the end lines extended.
+float calibratedPH(const Calib &c, float v) {
+  if (c.phN == 1) return defaultPH(v) + (c.phVal[0] - defaultPH(c.phV[0]));
+  int i = 0;
+  while (i < c.phN - 2 && v > c.phV[i + 1]) i++;   // segment [i, i+1] (sorted by voltage, low first)
+  return c.phVal[i] + (c.phVal[i + 1] - c.phVal[i]) / (c.phV[i + 1] - c.phV[i]) * (v - c.phV[i]);
+}
+
+float standardNTU(float v) {
+  if (v < 2.5) return 3000.0;
+  if (v >= DEF_TURB_CLEAR_V) return 0.0;
+  return -1120.4 * v * v + 5742.3 * v - 4352.9;
+}
+
+// cloudTask: read settings/calibration. A failed read keeps the last good copy.
+void pollCalibration() {
+  if (!ensureToken()) return;
+  String body;
+  if (firebaseSend("GET", "settings/calibration", "", &body) != 200) return;
+  JsonDocument doc;
+  if (deserializeJson(doc, body)) return;   // "null" -> empty doc -> defaults
+
+  Calib c;
+  // pH points: an array, or an object if Firebase stored it with gaps
+  auto addPoint = [&](JsonVariantConst p) {
+    float v = p["v"] | NAN, ph = p["ph"] | NAN;
+    if (!isfinite(v) || !isfinite(ph) || v <= 0 || ph < 0 || ph > 14 || c.phN >= PH_MAX_POINTS) return;
+    for (int k = 0; k < c.phN; k++) if (fabsf(c.phV[k] - v) < 0.001f) return;   // same voltage twice: no slope
+    c.phV[c.phN] = v;
+    c.phVal[c.phN] = ph;
+    c.phN++;
+  };
+  JsonVariantConst pts = doc["ph"]["points"];
+  if (pts.is<JsonArrayConst>())       for (JsonVariantConst p : pts.as<JsonArrayConst>()) addPoint(p);
+  else if (pts.is<JsonObjectConst>()) for (JsonPairConst kv : pts.as<JsonObjectConst>()) addPoint(kv.value());
+  for (int a = 0; a < c.phN; a++)     // sort by voltage
+    for (int b = a + 1; b < c.phN; b++)
+      if (c.phV[b] < c.phV[a]) { std::swap(c.phV[a], c.phV[b]); std::swap(c.phVal[a], c.phVal[b]); }
+
+  float k = doc["tds"]["k"] | 1.0f;
+  c.tdsK = (isfinite(k) && k > 0.05f && k < 20) ? k : 1;
+  float cv = doc["turbidity"]["clear_v"] | NAN;
+  if (isfinite(cv) && cv > 0.5f && cv < 5.5f) { c.hasClearV = true; c.clearV = cv; }
+
+  taskENTER_CRITICAL(&calibMux);
+  bool changed = c.phN != calib.phN || c.tdsK != calib.tdsK || c.hasClearV != calib.hasClearV || c.clearV != calib.clearV;
+  for (int a = 0; !changed && a < c.phN; a++) changed = c.phV[a] != calib.phV[a] || c.phVal[a] != calib.phVal[a];
+  calib = c;
+  taskEXIT_CRITICAL(&calibMux);
+  if (changed) Serial.printf(" CALIB    : pH %d point(s), TDS k %.3f, turbidity clear %s%.3f V\n",
+                             c.phN, c.tdsK, c.hasClearV ? "" : "(default) ", c.clearV);
+}
+
+// rxTask: apply the calibration to one reading (sensors with a fault flag are left alone)
+void applyCalibration(NodeReading &r) {
+  Calib c;
+  taskENTER_CRITICAL(&calibMux);
+  c = calib;
+  taskEXIT_CRITICAL(&calibMux);
+
+  if (!(r.flags & FLAG_PH_FAIL) && c.phN > 0) r.ph = calibratedPH(c, r.phVolt);
+  if (!(r.flags & FLAG_TDS_FAIL)) r.tdsPpm = max(0.0f, r.tdsPpm * c.tdsK);
+  if (!(r.flags & FLAG_TURB_FAIL) && c.hasClearV)
+    r.turbidityNtu = max(0.0f, standardNTU(r.turbVolt - (c.clearV - DEF_TURB_CLEAR_V)));
+}
+
 // ---------- Ultrasonic level sensors (HC-SR04) - sensorTask ----------
 // VCC -> VIN (5 V), GND -> GND. Each Echo goes through a divider (5 V -> 3.3 V):
 //   Echo --[10k]--+-- GPIO --[20k]-- GND
@@ -1258,6 +1357,10 @@ void handleReading(NodeReading &r) {
     r.flags |= FLAG_TEMP_FAIL;
   }
 
+  // Dashboard calibration (settings/calibration): everything below - upload, history,
+  // alerts - uses the calibrated values. The raw voltages are uploaded unchanged.
+  applyCalibration(r);
+
   bool tempOk = !(r.flags & FLAG_TEMP_FAIL);
   bool phOk   = !(r.flags & FLAG_PH_FAIL);
   bool turbOk = !(r.flags & FLAG_TURB_FAIL);
@@ -1380,7 +1483,7 @@ void sensorTask(void *) {
 // While the cloud is DOWN every Firebase call returns at once (no blocking), so the
 // queues keep draining: readings go to flash, other jobs are skipped.
 void cloudTask(void *) {
-  uint32_t lastControl = 0, lastCommands = 0, lastSchedule = 0, lastLevels = 0;
+  uint32_t lastControl = 0, lastCommands = 0, lastSchedule = 0, lastLevels = 0, lastCalib = 0;
   for (;;) {
     if (cloudCameBack) {
       cloudCameBack = false;
@@ -1426,6 +1529,10 @@ void cloudTask(void *) {
     if (lastLevels == 0 || millis() - lastLevels >= LEVELS_POLL_MS) {
       lastLevels = millis();
       pollLevels();
+    }
+    if (lastCalib == 0 || millis() - lastCalib >= CALIB_POLL_MS) {
+      lastCalib = millis();
+      pollCalibration();
     }
   }
 }

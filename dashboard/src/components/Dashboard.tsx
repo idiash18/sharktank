@@ -202,7 +202,7 @@ function LiveDashboard({ email }: { email: string }) {
         now={now}
       />
 
-      <WaterQuality node={n} gateway={gateway} evals={evals} />
+      <WaterQuality node={n} gateway={gateway} evals={evals} live={!!n && !nodeStale} />
 
       <div className="grid gap-5 lg:grid-cols-[2fr_1fr]">
         <TrendsChart history={history.points} source={history.source} forecasts={forecasts} now={now} />

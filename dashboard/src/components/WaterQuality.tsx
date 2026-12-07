@@ -1,15 +1,24 @@
 "use client";
 
+import { useState } from "react";
 import { METRICS, METRIC_KEYS, type MetricKey } from "@/lib/config";
-import type { GatewayLatest, NodeLatest } from "@/lib/data";
-import { fmtNumber, LEVEL_STYLE, type MetricEval } from "@/lib/format";
+import { useValue, type CalibrationSettings, type CalSensor, type GatewayLatest, type NodeLatest } from "@/lib/data";
+import { fmtDayDate, fmtNumber, fmtTime, LEVEL_STYLE, type MetricEval } from "@/lib/format";
+import SensorCalibrateDialog from "./SensorCalibrateDialog";
 import { Card, Pill } from "./ui";
 
-export default function WaterQuality({ node, gateway, evals }: {
+// Tiles that can be calibrated from the dashboard (water temp is a DS18B20: no calibration)
+const CAL_SENSOR: Partial<Record<MetricKey, CalSensor>> = { ph: "ph", tds: "tds", turbidity: "turbidity" };
+
+export default function WaterQuality({ node, gateway, evals, live }: {
   node: NodeLatest | null;
   gateway: GatewayLatest | null;
   evals: Record<MetricKey, MetricEval>;
+  live: boolean; // the sensor node is online
 }) {
+  const cal = useValue<CalibrationSettings>("settings/calibration").data;
+  const [calibrating, setCalibrating] = useState<CalSensor | null>(null);
+
   const room = [
     gateway?.air_temp !== undefined && `Room ${fmtNumber(gateway.air_temp, 1)} °C`,
     gateway?.humidity !== undefined && `Humidity ${fmtNumber(gateway.humidity, 0)}%`,
@@ -23,14 +32,37 @@ export default function WaterQuality({ node, gateway, evals }: {
     >
       <div className="grid gap-3 sm:grid-cols-2 xl:grid-cols-4">
         {METRIC_KEYS.map((k) => (
-          <MetricTile key={k} k={k} value={node?.[k]} ev={evals[k]} />
+          <MetricTile
+            key={k}
+            k={k}
+            value={node?.[k]}
+            ev={evals[k]}
+            calTs={CAL_SENSOR[k] ? cal?.[CAL_SENSOR[k]!]?.ts : undefined}
+            onCalibrate={CAL_SENSOR[k] ? () => setCalibrating(CAL_SENSOR[k]!) : undefined}
+          />
         ))}
       </div>
+      {calibrating && (
+        <SensorCalibrateDialog
+          key={calibrating}
+          sensor={calibrating}
+          node={node}
+          live={live}
+          cal={cal}
+          onClose={() => setCalibrating(null)}
+        />
+      )}
     </Card>
   );
 }
 
-function MetricTile({ k, value, ev }: { k: MetricKey; value?: number; ev: MetricEval }) {
+function MetricTile({ k, value, ev, calTs, onCalibrate }: {
+  k: MetricKey;
+  value?: number;
+  ev: MetricEval;
+  calTs?: number; // when it was last calibrated on the dashboard
+  onCalibrate?: () => void;
+}) {
   const m = METRICS[k];
   const has = typeof value === "number" && Number.isFinite(value);
   const span = m.max - m.min;
@@ -72,6 +104,14 @@ function MetricTile({ k, value, ev }: { k: MetricKey; value?: number; ev: Metric
         </span>
         <span>{m.max}</span>
       </div>
+      {onCalibrate && (
+        <div className="mt-2 flex items-center justify-between gap-2 border-t border-slate-100 pt-2 text-[11px] text-slate-400">
+          <span>{calTs ? `Calibrated on ${fmtDayDate(calTs)}, ${fmtTime(calTs)}` : "Default calibration"}</span>
+          <button type="button" onClick={onCalibrate} className="font-medium text-sky-700 hover:text-sky-900">
+            Calibrate
+          </button>
+        </div>
+      )}
     </div>
   );
 }

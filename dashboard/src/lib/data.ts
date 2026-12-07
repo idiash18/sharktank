@@ -31,6 +31,9 @@ export interface NodeLatest {
   ph_ok?: boolean;
   turb_ok?: boolean;
   tds_ok?: boolean;
+  ph_v?: number; // raw module voltages, used for calibration
+  tds_v?: number;
+  turb_v?: number;
   rx?: number;
   lost?: number;
 }
@@ -246,6 +249,49 @@ export async function setDevice(id: string, on: boolean) {
 export async function setFeedTimes(times: string[]) {
   const clean = [...new Set(times.filter((t) => /^([01]\d|2[0-3]):[0-5]\d$/.test(t)))].sort();
   await set(ref(db, "settings/schedule/feed_times"), clean.length ? clean : null);
+}
+
+/**
+ * settings/calibration: water sensors, set with "Calibrate" on the Water quality card.
+ * The gateway reads it every 10 s and applies it before uploading / alerting (SCHEMA.md).
+ */
+export interface PhPoint {
+  v: number; // ph_v (module volts) measured in the buffer
+  ph: number; // the buffer's pH
+}
+export interface CalibrationSettings {
+  ph?: { points?: PhPoint[] | Record<string, PhPoint>; ts?: number };
+  tds?: { k?: number; ts?: number };
+  turbidity?: { clear_v?: number; ts?: number };
+}
+export type CalSensor = keyof CalibrationSettings;
+
+export function phPoints(c: CalibrationSettings | null | undefined): PhPoint[] {
+  const p = c?.ph?.points;
+  if (!p) return [];
+  return (Array.isArray(p) ? p : Object.values(p)).filter(
+    (x) => x && typeof x.v === "number" && typeof x.ph === "number",
+  );
+}
+
+export async function savePhPoints(points: PhPoint[]) {
+  const clean = [...points]
+    .sort((a, b) => a.ph - b.ph)
+    .map((p) => ({ v: Math.round(p.v * 1000) / 1000, ph: Math.round(p.ph * 100) / 100 }));
+  await set(ref(db, "settings/calibration/ph"), clean.length ? { points: clean, ts: serverTimestamp() } : null);
+}
+
+export async function setTdsK(k: number) {
+  await set(ref(db, "settings/calibration/tds"), { k: Math.round(k * 10000) / 10000, ts: serverTimestamp() });
+}
+
+export async function setTurbClearV(v: number) {
+  await set(ref(db, "settings/calibration/turbidity"), { clear_v: Math.round(v * 1000) / 1000, ts: serverTimestamp() });
+}
+
+/** Back to the node's default curve. TDS keeps k = 1 (no date = not calibrated). */
+export async function resetCalibration(sensor: CalSensor) {
+  await set(ref(db, `settings/calibration/${sensor}`), sensor === "tds" ? { k: 1 } : null);
 }
 
 /** Write calibration values (whole mm) to settings/levels/{container}; the gateway reads them within ~10 s. */
