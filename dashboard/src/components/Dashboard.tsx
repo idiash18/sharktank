@@ -37,7 +37,7 @@ import Header from "./Header";
 import StatusCard, { type WatchItem } from "./StatusCard";
 import WaterQuality from "./WaterQuality";
 import TrendsChart from "./TrendsChart";
-import TanksCard, { aquariumPct } from "./TanksCard";
+import TanksCard from "./TanksCard";
 import DevicesCard from "./DevicesCard";
 import ScheduleCard from "./ScheduleCard";
 import AlertsCard from "./AlertsCard";
@@ -113,7 +113,7 @@ function LiveDashboard() {
   const gatewayOnline = typeof gateway?.ts === "number" && now - gateway.ts < ONLINE_WINDOW_MS;
 
   const extra: WatchItem[] = [];
-  const aq = aquariumPct(gateway?.distance_mm);
+  const aq = gateway?.water_pct;
   if (aq !== undefined && aq < 75) extra.push({ level: aq < 60 ? "bad" : "watch", text: "the aquarium water level is low" });
   if (tanks?.food !== undefined && tanks.food < FOOD_LOW_PCT) extra.push({ level: "watch", text: "the food container is low" });
   if (tanks?.fresh !== undefined && tanks.fresh < WATER_CHANGE_USES_PCT) extra.push({ level: "watch", text: "the fresh-water tank needs refilling" });
@@ -143,6 +143,7 @@ function LiveDashboard() {
         feedQueued={queued("feed")}
         waterChangeQueued={queued("water_change")}
         gatewayOnline={gatewayOnline}
+        defaultPortions={Math.min(5, Math.max(1, Math.round(schedule?.portions ?? 1)))}
         now={now}
       />
 
@@ -150,7 +151,7 @@ function LiveDashboard() {
 
       <div className="grid gap-5 lg:grid-cols-[2fr_1fr]">
         <TrendsChart history={history.points} source={history.source} forecasts={forecasts} now={now} />
-        <TanksCard distanceMm={gateway?.distance_mm} tanks={tanks} />
+        <TanksCard gateway={gateway} tanks={tanks} />
       </div>
 
       <div className="grid gap-5 md:grid-cols-2 xl:grid-cols-3">

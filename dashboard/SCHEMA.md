@@ -8,21 +8,21 @@ on the dashboard.
 | Path | Who writes | Dashboard | Shape |
 |---|---|---|---|
 | `latest/node1` | gateway (exists) | R | `{node, seq, ts, ph, water_temp, turbidity, tds, *_ok, rx, lost}` – a missing sensor is omitted |
-| `latest/gateway` | gateway (exists) | R | `{ts, air_temp, humidity, pressure, lux, distance_mm, rssi, uptime_s}` |
+| `latest/gateway` | gateway (exists) | R | `{ts, air_temp, humidity, pressure, lux, distance_mm, water_level_mm, water_pct?, food_mm, food_level_mm, rssi, uptime_s}` – `*_mm`: HC-SR04 distance to the surface; `*_level_mm`: height above the empty level; `water_pct` / `tanks/food` only once the gateway has a FULL distance |
 | `readings/{id}/{push}` | gateway (exists) | R (fallback) | same as `latest/{id}`; dashboard loads only the last 2000 |
 | `hourly/{id}/{YYYYMMDDHH}` | gateway (todo) | R | `{ts, ph, water_temp, tds, turbidity}` hourly averages – lets the chart show 7 days cheaply |
 | `forecast/{metric}` | AI (todo, M4) | R | `{updated, model, limit, reach_at, points: [{ts, v}, …]}` – `metric` is `tds`, `ph`, `water_temp` or `turbidity` |
 | `ai/status` | AI (todo, M4) | R | `{updated, anomaly: bool, summary?: string}` |
-| `tanks` | gateway (todo) | R | `{fresh, waste, food}` in % full |
-| `devices/{id}` | gateway (todo) | R | `{on: bool, note?: string, ts}` – ids: `filter, air, led, drain, refill, feeder` |
+| `tanks` | gateway (`food` exists, PATCHed) | R | `{fresh, waste, food}` in % full |
+| `devices/{id}` | gateway (`drain`, `refill`, `feeder` exist) | R | `{on: bool, note?: string, ts}` – ids: `filter, air, led, drain, refill, feeder` |
 | `water_change` | gateway (todo) | R | `{running, step: "drain"\|"refill", last_at, last_pct}` |
-| `feed_log/{push}` | gateway (todo) | R | `{ts, portions, by}` |
-| `alerts/{push}` | gateway (todo, M6) | R | `{title, ts, level: "info"\|"warn"\|"crit", type, discord: bool}` |
+| `feed_log/{push}` | gateway (exists) | R | `{ts, portions, by}` |
+| `alerts/{push}` | gateway (exists, M6) | R | `{title, ts, level: "info"\|"warn"\|"crit", type, discord: bool}` |
 | `settings/schedule` | you (Firebase console) | R | `{feed_times: ["08:00","18:00"], portions: 1, led_on: "08:00", led_off: "20:00"}` |
 | `settings/alerts/{type}` | dashboard | R/W | `true`/`false` – types listed in `src/lib/config.ts` (`ALERT_TYPES`); missing = on |
 | `control/estop` | dashboard | R/W | `{on: bool, by, ts}` – gateway must stop all pumps + feeder while `on` |
 | `control/{device}` | dashboard | W | `{on: bool, by, ts}` – manual switch for `filter`, `air`, `led` |
-| `commands/{push}` | dashboard | R/W | `{cmd: "feed"\|"water_change"\|"estop"\|"resume", by, ts}` – gateway runs it, then deletes it. `feed` / `water_change` older than 60 s must be deleted **without** running (see below) |
+| `commands/{push}` | dashboard | R/W | `{cmd: "feed"\|"water_change"\|"estop"\|"resume", by, ts, portions?}` – `portions` (1–5) only on `feed`; missing = `settings/schedule/portions` – gateway runs it, then deletes it. `feed` / `water_change` older than 60 s must be deleted **without** running (see below) |
 
 ## Command expiry (gateway)
 

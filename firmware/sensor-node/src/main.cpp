@@ -6,7 +6,7 @@
 
 // ---------------- ESP-NOW ----------------
 // MAC of the gateway board: it prints "MAC  xx:xx:xx:xx:xx:xx" on its serial monitor at boot.
-uint8_t GATEWAY_MAC[6] = {0x9C, 0x9C, 0x1F, 0xF7, 0x42, 0xF0};   // gateway 9C:9C:1F:F7:42:F0
+uint8_t GATEWAY_MAC[] = {0xB4, 0xBF, 0xE9, 0x33, 0x0A, 0x4C};   // gateway B4:BF:E9:33:0A:4C
 const char *NODE_ID = "node1";
 const uint32_t SEND_INTERVAL_MS = 5000;   // gateway uploads every message to Firebase, so don't flood it
 
@@ -19,10 +19,17 @@ const float VREF = 3.3;
 const int WINDOW_SIZE = 5;      // moving average for turbidity + TDS
 const float TDS_REF_TEMP_C = 25.0;   // no water temp sensor on this node: TDS uses a fixed 25 °C
 
-// ---------------- pH calibration (3 points, from ph.cpp) ----------------
-const float PH4 = 4.01, R4 = 3493;
-const float PH7 = 6.86, R7 = 2799;
-const float PH9 = 9.18, R9 = 2311;
+// pH and turbidity modules output up to 5 V, so each goes through a divider:
+// GPIO sees 20/(10+20) = 2/3 of the module voltage; multiply back by 1.5.
+const float DIVIDER_RATIO = (10.0 + 20.0) / 20.0;
+const float ADC_MAX_MV = 3100;  // ESP32 ADC (11 dB) saturates around here
+
+// ---------------- pH calibration (3 points, module volts, from ph.cpp CAL_MODE) ----------------
+// TODO: recalibrate with the divider in place (pio run -e ph, CAL_MODE = true).
+// These are estimates converted from the old raw values (3493 / 2799 / 2311).
+const float PH4 = 4.01, V4 = 2.815;
+const float PH7 = 6.86, V7 = 2.256;
+const float PH9 = 9.18, V9 = 1.862;
 
 // ---------------- State ----------------
 float turbidity_values[WINDOW_SIZE];
@@ -97,12 +104,19 @@ void setupEspNow() {
   if (esp_now_add_peer(&peer) != ESP_OK) Serial.println("ESP-NOW add peer failed");
 }
 
+// ================= Divided analog inputs =================
+// Voltage at the module's output (before the divider), using the ESP32's
+// factory-calibrated ADC reading.
+float readModuleVolts(int pin) {
+  return analogReadMilliVolts(pin) / 1000.0 * DIVIDER_RATIO;
+}
+
 // ================= pH =================
-// 50 samples, sort, average the middle 20 (drops noise spikes)
-float readPhRaw() {
+// 50 samples, sort, average the middle 20 (drops noise spikes). Returns ADC mV at the pin.
+float readPhPinMv() {
   int buf[50];
   for (int i = 0; i < 50; i++) {
-    buf[i] = analogRead(PH_PIN);
+    buf[i] = analogReadMilliVolts(PH_PIN);
     delay(5);
   }
   for (int i = 0; i < 50; i++)
@@ -113,13 +127,13 @@ float readPhRaw() {
   return sum / 20.0;
 }
 
-float rawToPH(float raw) {
-  if (raw >= R7) {
-    float slope = (PH7 - PH4) / (R7 - R4);   // ฝั่งกรด
-    return PH7 + slope * (raw - R7);
+float voltToPH(float v) {
+  if (v >= V7) {
+    float slope = (PH7 - PH4) / (V7 - V4);   // ฝั่งกรด
+    return PH7 + slope * (v - V7);
   } else {
-    float slope = (PH9 - PH7) / (R9 - R7);   // ฝั่งด่าง
-    return PH7 + slope * (raw - R7);
+    float slope = (PH9 - PH7) / (V9 - V7);   // ฝั่งด่าง
+    return PH7 + slope * (v - V7);
   }
 }
 
@@ -158,11 +172,12 @@ void setup() {
 
   analogReadResolution(12);
   analogSetPinAttenuation(PH_PIN, ADC_11db);
+  analogSetPinAttenuation(TURBIDITY_PIN, ADC_11db);
   pinMode(TURBIDITY_PIN, INPUT);
   pinMode(TDS_PIN, INPUT);
 
   // Pre-fill the moving-average windows so the first readings aren't dragged toward 0
-  float t0 = analogRead(TURBIDITY_PIN);
+  float t0 = readModuleVolts(TURBIDITY_PIN);
   float d0 = analogRead(TDS_PIN);
   for (int i = 0; i < WINDOW_SIZE; i++) {
     turbidity_values[i] = t0;
@@ -185,18 +200,17 @@ void loop() {
   r.flags |= FLAG_TEMP_FAIL;
 
   // ---- pH ----
-  float phRaw = readPhRaw();
-  r.phVolt = phRaw / 4095.0 * VREF;
-  if (phRaw >= 4000) {          // เกินช่วงวัด / probe unplugged
+  float phPinMv = readPhPinMv();
+  r.phVolt = phPinMv / 1000.0 * DIVIDER_RATIO;   // module output voltage
+  if (phPinMv >= ADC_MAX_MV) {  // เกินช่วงวัด / probe unplugged
     r.flags |= FLAG_PH_FAIL;
     r.ph = NAN;
   } else {
-    r.ph = rawToPH(phRaw);
+    r.ph = voltToPH(r.phVolt);
   }
 
   // ---- Turbidity ----
-  float turbAvg = pushAndAverage(turbidity_values, analogRead(TURBIDITY_PIN));
-  r.turbVolt = turbAvg / 4095.0 * VREF;
+  r.turbVolt = pushAndAverage(turbidity_values, readModuleVolts(TURBIDITY_PIN));
   r.turbidityNtu = voltageToNTU(r.turbVolt);
 
   // ---- TDS ----
@@ -206,8 +220,8 @@ void loop() {
 
   // ---- Print ----
   Serial.println("----------------------------------------");
-  if (r.flags & FLAG_PH_FAIL) Serial.printf("pH        : เกินช่วงวัด (raw %.0f)\n", phRaw);
-  else                        Serial.printf("pH        : %.2f   (raw %.0f)\n", r.ph, phRaw);
+  if (r.flags & FLAG_PH_FAIL) Serial.printf("pH        : เกินช่วงวัด (%.3f V)\n", r.phVolt);
+  else                        Serial.printf("pH        : %.2f   (%.3f V)\n", r.ph, r.phVolt);
 
   Serial.printf("Turbidity : %.1f NTU (%.3f V)\n", r.turbidityNtu, r.turbVolt);
   Serial.printf("TDS       : %.1f ppm (%.3f V)\n", r.tdsPpm, r.tdsVolt);

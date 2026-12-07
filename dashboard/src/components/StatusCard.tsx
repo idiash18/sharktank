@@ -13,7 +13,7 @@ export interface WatchItem {
 
 export default function StatusCard({
   evals, extraItems, ai, tdsForecast, waterChange, estopOn,
-  nodeStaleMs, feedQueued, waterChangeQueued, gatewayOnline, now,
+  nodeStaleMs, feedQueued, waterChangeQueued, gatewayOnline, defaultPortions, now,
 }: {
   evals: Record<MetricKey, MetricEval>;
   extraItems: WatchItem[];
@@ -27,9 +27,12 @@ export default function StatusCard({
   feedQueued: boolean;
   waterChangeQueued: boolean;
   gatewayOnline: boolean;
+  /** settings/schedule/portions: pre-selected in the Feed dialog. */
+  defaultPortions: number;
   now: number;
 }) {
   const [pending, setPending] = useState<null | "feed" | "water_change">(null);
+  const [portions, setPortions] = useState(defaultPortions);
   const [busy, setBusy] = useState(false);
   const [sent, setSent] = useState("");
   const [error, setError] = useState("");
@@ -72,8 +75,12 @@ export default function StatusCard({
     setBusy(true);
     setError("");
     try {
-      await sendCommand(pending);
-      setSent(pending === "feed" ? "Feed command sent to the gateway" : "Water change requested");
+      await sendCommand(pending, pending === "feed" ? { portions } : {});
+      setSent(
+        pending === "feed"
+          ? `Feed command sent to the gateway (${portions} portion${portions > 1 ? "s" : ""})`
+          : "Water change requested",
+      );
       setPending(null);
       setTimeout(() => setSent(""), 5000);
     } catch (e) {
@@ -122,7 +129,14 @@ export default function StatusCard({
               : null}
         </p>
         <div className="mt-5 flex flex-wrap gap-2">
-          <Button variant="primary" onClick={() => setPending("feed")} disabled={estopOn || feedQueued}>
+          <Button
+            variant="primary"
+            onClick={() => {
+              setPortions(defaultPortions);
+              setPending("feed");
+            }}
+            disabled={estopOn || feedQueued}
+          >
             {feedQueued ? "Feed queued…" : "Feed now"}
           </Button>
           <Button onClick={() => setPending("water_change")} disabled={estopOn || waterChange?.running || waterChangeQueued}>
@@ -173,9 +187,29 @@ export default function StatusCard({
           </>
         }
       >
-        {pending === "feed"
-          ? "The feeder drops one portion. This counts towards today's feeding."
-          : "The drain pump removes about 20% of the water, then the refill pump tops it up from the fresh-water tank. It stops by itself if the water level sensor sees a problem."}
+        {pending === "feed" ? (
+          <>
+            <p>The feeder servo opens once per portion. This counts towards today&apos;s feeding.</p>
+            <div className="mt-3 flex items-center gap-2" role="radiogroup" aria-label="Portions">
+              <span className="text-slate-600">Portions</span>
+              {[1, 2, 3, 4, 5].map((p) => (
+                <button
+                  key={p}
+                  role="radio"
+                  aria-checked={portions === p}
+                  onClick={() => setPortions(p)}
+                  className={`h-8 w-8 rounded-lg text-sm font-medium tabular-nums ring-1 transition-colors ${
+                    portions === p ? "bg-sky-600 text-white ring-sky-600" : "bg-white text-slate-700 ring-slate-300 hover:bg-slate-50"
+                  }`}
+                >
+                  {p}
+                </button>
+              ))}
+            </div>
+          </>
+        ) : (
+          "The drain pump removes about 20% of the water, then the refill pump tops it up from the fresh-water tank. It stops by itself if the water level sensor sees a problem."
+        )}
         {!gatewayOnline && (
           <p className="mt-3 text-amber-700">
             The gateway is offline. If it does not pick the command up within {Math.round(COMMAND_TTL_MS / 1000)} s,

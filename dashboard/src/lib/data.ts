@@ -41,7 +41,11 @@ export interface GatewayLatest {
   humidity?: number;
   pressure?: number;
   lux?: number;
-  distance_mm?: number;
+  distance_mm?: number; // ultrasonic: sensor -> aquarium water surface
+  water_level_mm?: number; // aquarium water height above the empty level
+  water_pct?: number; // only once the gateway has a FULL distance
+  food_mm?: number; // ultrasonic: sensor -> food surface in the feeder container
+  food_level_mm?: number; // food height above the empty level (food % is in tanks/food)
   rssi?: number;
   uptime_s?: number;
 }

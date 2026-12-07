@@ -15,7 +15,8 @@ void loop()
     {
         turbidity_values[i] = turbidity_values[i + 1];
     }
-    turbidity_values[WINDOW_SIZE - 1] = analogRead(TURBIDITY_PIN);
+    // Module OUT --[10k]--+-- GPIO35 --[20k]-- GND: pin sees 2/3, so x1.5 = module volts
+    turbidity_values[WINDOW_SIZE - 1] = analogReadMilliVolts(TURBIDITY_PIN) / 1000.0 * 1.5;
 
     float turbidity = 0;
     for (int i = 0; i < WINDOW_SIZE; i++)
@@ -25,7 +26,7 @@ void loop()
 
     float turbidity_avg = turbidity / WINDOW_SIZE;
 
-    float voltage = (turbidity_avg / 4095.0) * 3.3;
+    float voltage = turbidity_avg;   // already module volts
 
     float ntu = 0.0;
     if (voltage < 2.5) {
@@ -39,7 +40,7 @@ void loop()
         ntu = -1120.4 * (voltage * voltage) + 5742.3 * voltage - 4352.9;
     }
     
-    Serial.print("Raw: ");
+    Serial.print("Avg V: ");
     Serial.println(turbidity_avg);
     Serial.print("Voltage: ");
     Serial.println(voltage);

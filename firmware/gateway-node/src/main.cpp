@@ -5,11 +5,14 @@
 #include <HTTPClient.h>
 #include <WiFiClientSecure.h>
 #include <ArduinoJson.h>
+#include <ESP32Servo.h>
+#include <sys/time.h>
 #include "message.h"
 #include "secrets.h"  // WIFI_SSID, WIFI_PASS, FB_API_KEY, FB_DB_URL, FB_EMAIL, FB_PASSWORD
 
 const uint8_t ESPNOW_CHANNEL = 1;          // only used if Wi-Fi does not connect
 const uint32_t NO_DATA_WARN_MS = 15000;
+const uint32_t NODE_OFFLINE_MS = 30000;    // Discord alert after this long without data (= dashboard ONLINE_WINDOW_MS)
 const uint32_t GATEWAY_STATUS_MS = 10000;  // heartbeat to latest/gateway (dashboard online window is 30 s)
 
 QueueHandle_t rxQueue;
@@ -103,6 +106,191 @@ void upload(const char *id, JsonDocument &doc) {
   Serial.printf(" Firebase : latest=%s  history=%s\n", httpText(c1).c_str(), httpText(c2).c_str());
 }
 
+// ---------- Alerts -> Firebase alerts/ + Discord ----------
+// `type` is one of ALERT_TYPES in dashboard/src/lib/config.ts. settings/alerts/{type} = false
+// turns Discord off for that type (missing = on); the alert still shows on the dashboard.
+#ifndef DISCORD_WEBHOOK_URL
+#define DISCORD_WEBHOOK_URL ""
+#endif
+
+bool sendDiscord(const char *level, const String &title) {
+  if (strlen(DISCORD_WEBHOOK_URL) == 0 || WiFi.status() != WL_CONNECTED) return false;
+  WiFiClientSecure client;
+  client.setInsecure();
+  HTTPClient http;
+  http.begin(client, DISCORD_WEBHOOK_URL);
+  http.addHeader("Content-Type", "application/json");
+
+  const char *icon = strcmp(level, "crit") == 0 ? "🔴" : strcmp(level, "warn") == 0 ? "🟠" : "🟢";
+  JsonDocument doc;
+  doc["username"] = "Smart Aquarium";
+  doc["content"] = String(icon) + " " + title;
+  String body;
+  serializeJson(doc, body);
+
+  int code = http.POST(body);
+  http.end();
+  bool ok = code == 200 || code == 204;   // Discord answers 204 No Content
+  if (!ok) Serial.printf(" Discord  : failed (%s)\n", httpText(code).c_str());
+  return ok;
+}
+
+bool discordEnabled(const char *type) {
+  String body;
+  if (firebaseSend("GET", String("settings/alerts/") + type, "", &body) != 200) return true;
+  body.trim();
+  return body != "false";
+}
+
+void raiseAlert(const char *type, const char *level, const String &title) {
+  Serial.printf(" ALERT    : [%s] %s\n", level, title.c_str());
+  if (!ensureToken()) return;   // offline: the alert is lost (it is also in the serial log)
+  bool sent = discordEnabled(type) && sendDiscord(level, title);
+
+  JsonDocument doc;
+  doc["title"]   = title;
+  doc["level"]   = level;
+  doc["type"]    = type;
+  doc["discord"] = sent;
+  doc["ts"][".sv"] = "timestamp";
+  String json;
+  serializeJson(doc, json);
+  firebaseSend("POST", "alerts", json);
+}
+
+// Debounced on/off condition: changes state only after `need` checks in a row
+// disagree with it. Returns +1 when it turns on, -1 when it turns off, 0 otherwise.
+struct Watch {
+  bool active = false;
+  uint8_t streak = 0;
+};
+
+int updateWatch(Watch &w, bool bad, uint8_t need) {
+  if (bad == w.active) { w.streak = 0; return 0; }
+  if (++w.streak < need) return 0;
+  w.active = bad;
+  w.streak = 0;
+  return bad ? 1 : -1;
+}
+
+// Safe ranges: keep in step with METRICS in dashboard/src/lib/config.ts
+struct Range { const char *name; float lo, hi; const char *unit; int decimals; };
+const Range PH_RANGE   = {"pH",        6.5, 7.5,  "",     2};
+const Range TDS_RANGE  = {"TDS",       0,   400,  " ppm", 0};
+const Range TURB_RANGE = {"Turbidity", 0,   10,   " NTU", 1};
+const uint8_t QUALITY_CONFIRM = 3;   // readings in a row (5 s apart) before alerting
+
+Watch phWatch, tdsWatch, turbWatch;            // value out of range
+Watch phFault, tdsFault, turbFault;            // sensor flag set
+Watch nodeOffline, foodLow, aquariumLow;
+
+void checkRange(const Range &r, Watch &w, bool ok, float v) {
+  if (!ok) return;   // a dead sensor is reported by checkFault instead
+  int e = updateWatch(w, v < r.lo || v > r.hi, QUALITY_CONFIRM);
+  String val = String(v, r.decimals) + r.unit;
+  if (e > 0) raiseAlert("water_quality", "warn", String(r.name) + " is out of the safe range: " + val +
+                        " (safe " + String(r.lo, r.decimals) + "-" + String(r.hi, r.decimals) + r.unit + ")");
+  if (e < 0) raiseAlert("water_quality", "info", String(r.name) + " is back to normal: " + val);
+}
+
+void checkFault(const char *name, Watch &w, bool ok) {
+  int e = updateWatch(w, !ok, 2);
+  if (e > 0) raiseAlert("sensor_fault", "warn", String(name) + " sensor is not responding (unplugged?)");
+  if (e < 0) raiseAlert("sensor_fault", "info", String(name) + " sensor is working again");
+}
+
+// ---------- Ultrasonic level sensors (HC-SR04) ----------
+// All four pins sit next to each other on one side of the DevKit V1
+// (D19, D18, [D5], TX2 = GPIO17, RX2 = GPIO16); D5 is skipped because it is a boot pin.
+// Food container : Trig D19,           Echo D18
+// Aquarium water : Trig TX2 (GPIO17),  Echo RX2 (GPIO16)
+// Modules run on 5 V (VIN), so each Echo goes through a divider:
+//   Echo --[10k]--+-- GPIO --[20k]-- GND   (5 V -> 3.3 V)
+struct Sonar { const char *name; int trig; int echo; };
+const Sonar foodSonar  = {"Food",  19, 18};
+const Sonar waterSonar = {"Water", 17, 16};
+
+// Calibration: distance from the sensor down to the surface, in mm.
+//   *_EMPTY_MM : measured with the container / aquarium empty
+//   *_FULL_MM  : measured when full. 0 = not measured yet: the level is sent only
+//                as mm above empty, with no % and no "low" alert.
+// This is the only place these numbers live; the dashboard shows what the gateway sends.
+const long FOOD_EMPTY_MM     = 150;   // TODO: put the measured value here
+const long FOOD_FULL_MM      = 0;
+const int  FOOD_LOW_PCT      = 20;    // same as FOOD_LOW_PCT in dashboard/src/lib/config.ts
+
+const long AQUARIUM_EMPTY_MM = 300;   // TODO: put the measured value here
+const long AQUARIUM_FULL_MM  = 0;
+const int  AQUARIUM_LOW_PCT  = 60;
+
+long foodMm  = -1;   // last readings, -1 = no echo
+long waterMm = -1;
+
+void setupSonar(const Sonar &s) {
+  pinMode(s.trig, OUTPUT);
+  digitalWrite(s.trig, LOW);
+  pinMode(s.echo, INPUT);
+}
+
+long pingMm(const Sonar &s) {
+  digitalWrite(s.trig, LOW);  delayMicroseconds(2);
+  digitalWrite(s.trig, HIGH); delayMicroseconds(10);
+  digitalWrite(s.trig, LOW);
+  unsigned long us = pulseIn(s.echo, HIGH, 30000);   // 30 ms ~ 5 m: never hang
+  return us ? (long)(us * 0.343 / 2) : -1;
+}
+
+// Median of 3 pings. Each ping waits 60 ms so the two sensors never hear each other's echo.
+long readMm(const Sonar &s) {
+  long v[3];
+  int n = 0;
+  for (int i = 0; i < 3; i++) {
+    long d = pingMm(s);
+    if (d > 0) v[n++] = d;
+    delay(60);
+  }
+  if (n == 0) return -1;
+  for (int i = 0; i < n; i++)
+    for (int j = i + 1; j < n; j++)
+      if (v[j] < v[i]) { long t = v[i]; v[i] = v[j]; v[j] = t; }
+  return v[n / 2];
+}
+
+// Height of the contents above the empty level (mm)
+long levelAboveEmpty(long distMm, long emptyMm) { return max(0L, emptyMm - distMm); }
+
+// % full, or -1 when the full level has not been measured yet
+int levelPercent(long distMm, long emptyMm, long fullMm) {
+  if (fullMm <= 0 || fullMm >= emptyMm) return -1;
+  float p = (float)(emptyMm - distMm) / (emptyMm - fullMm) * 100;
+  return constrain((int)lroundf(p), 0, 100);
+}
+
+int foodPercent(long mm)  { return levelPercent(mm, FOOD_EMPTY_MM, FOOD_FULL_MM); }
+int waterPercent(long mm) { return levelPercent(mm, AQUARIUM_EMPTY_MM, AQUARIUM_FULL_MM); }
+
+void readLevels() {
+  foodMm  = readMm(foodSonar);
+  waterMm = readMm(waterSonar);
+  Serial.printf(" LEVEL    : food %ld mm%s  water %ld mm%s\n",
+                foodMm, foodMm < 0 ? " (no echo)" : "", waterMm, waterMm < 0 ? " (no echo)" : "");
+
+  // "Low" alerts need a %, so they only run once the full level is set.
+  // 10 points of hysteresis so a level right at the limit doesn't flap.
+  if (foodMm > 0 && foodPercent(foodMm) >= 0) {
+    int pct = foodPercent(foodMm);
+    int e = updateWatch(foodLow, pct < (foodLow.active ? FOOD_LOW_PCT + 10 : FOOD_LOW_PCT), 2);
+    if (e > 0) raiseAlert("food_low", "warn", "Food container is low (" + String(pct) + "%)");
+    if (e < 0) raiseAlert("food_low", "info", "Food container refilled (" + String(pct) + "%)");
+  }
+  if (waterMm > 0 && waterPercent(waterMm) >= 0) {
+    int pct = waterPercent(waterMm);
+    int e = updateWatch(aquariumLow, pct < (aquariumLow.active ? AQUARIUM_LOW_PCT + 10 : AQUARIUM_LOW_PCT), 2);
+    if (e > 0) raiseAlert("tanks", "crit", "Aquarium water level is low (" + String(pct) + "%) - check for leaks");
+    if (e < 0) raiseAlert("tanks", "info", "Aquarium water level is back to normal (" + String(pct) + "%)");
+  }
+}
+
 // Heartbeat: the dashboard shows "Gateway online" only while latest/gateway.ts is < 30 s old
 void uploadGatewayStatus() {
   if (WiFi.status() != WL_CONNECTED) return;
@@ -113,12 +301,34 @@ void uploadGatewayStatus() {
   doc["node"] = "gateway";
   doc["rssi"] = WiFi.RSSI();
   doc["uptime_s"] = millis() / 1000;
+  // Raw distances + height above empty; % only when the full level is set
+  if (waterMm > 0) {
+    doc["distance_mm"]    = waterMm;
+    doc["water_level_mm"] = levelAboveEmpty(waterMm, AQUARIUM_EMPTY_MM);
+    if (waterPercent(waterMm) >= 0) doc["water_pct"] = waterPercent(waterMm);
+  }
+  if (foodMm > 0) {
+    doc["food_mm"]       = foodMm;
+    doc["food_level_mm"] = levelAboveEmpty(foodMm, FOOD_EMPTY_MM);
+  }
   doc["ts"][".sv"] = "timestamp";
   String json;
   serializeJson(doc, json);
 
   int code = firebaseSend("PUT", "latest/gateway", json);
   if (code != 200) Serial.printf(" Firebase : gateway status failed (%s)\n", httpText(code).c_str());
+
+  // tanks/food %: PATCH so tanks/fresh and tanks/waste are left alone.
+  // Without a full level, write null to remove an old % instead of leaving it stale.
+  if (foodMm > 0) {
+    JsonDocument t;
+    int pct = foodPercent(foodMm);
+    if (pct >= 0) t["food"] = pct;
+    else          t["food"] = nullptr;
+    String tj;
+    serializeJson(t, tj);
+    firebaseSend("PATCH", "tanks", tj);
+  }
 }
 
 // ---------- Pumps (relays) + emergency stop ----------
@@ -231,9 +441,86 @@ void pollControl() {
   }
 }
 
+// ---------- Feeder (servo) ----------
+// Servo signal -> D26. Power the servo from 5 V (an MG996R needs its own 5-6 V supply
+// with GND joined to the ESP32 GND).
+const int PIN_FEEDER        = 26;
+const int FEEDER_CLOSED_DEG = 0;     // chute closed
+const int FEEDER_OPEN_DEG   = 90;    // chute open (adjust to the mechanism)
+const int FEEDER_OPEN_MS    = 400;   // how long the chute stays open per portion
+const int FEEDER_MAX_PORTIONS = 5;
+Servo feederServo;
+
+void setupFeeder() {
+  feederServo.attach(PIN_FEEDER, 500, 2400);
+  feederServo.write(FEEDER_CLOSED_DEG);   // always start closed
+  delay(500);
+  feederServo.detach();                   // no jitter / hum while idle
+}
+
+void reportFeeder(bool on, const char *note = nullptr) {
+  if (!ensureToken()) return;
+  JsonDocument doc;
+  doc["on"] = on;
+  if (note) doc["note"] = note;
+  doc["ts"][".sv"] = "timestamp";
+  String json;
+  serializeJson(doc, json);
+  firebaseSend("PUT", "devices/feeder", json);
+}
+
+// settings/schedule/portions, default 1
+int readPortions() {
+  String body;
+  if (firebaseSend("GET", "settings/schedule/portions", "", &body) != 200) return 1;
+  int n = body.toInt();   // "null" -> 0
+  return constrain(n > 0 ? n : 1, 1, FEEDER_MAX_PORTIONS);
+}
+
+void feed(int portions, const char *by) {
+  if (estopOn) {
+    Serial.println(" FEEDER   : skipped - emergency stop is on");
+    reportFeeder(false, "Not fed: emergency stop is on");
+    return;
+  }
+  Serial.printf(" FEEDER   : %d portion(s) (by %s)\n", portions, by);
+  reportFeeder(true);
+
+  feederServo.attach(PIN_FEEDER, 500, 2400);
+  for (int i = 0; i < portions; i++) {
+    feederServo.write(FEEDER_OPEN_DEG);
+    delay(FEEDER_OPEN_MS);
+    feederServo.write(FEEDER_CLOSED_DEG);
+    delay(500);
+  }
+  delay(300);
+  feederServo.detach();
+
+  reportFeeder(false);
+  JsonDocument log;
+  log["portions"] = portions;
+  log["by"] = by;
+  log["ts"][".sv"] = "timestamp";
+  String json;
+  serializeJson(log, json);
+  firebaseSend("POST", "feed_log", json);
+}
+
+// ---------- Real time (for command expiry) ----------
+const uint64_t COMMAND_TTL_MS = 60000;   // same as COMMAND_TTL_MS in dashboard/src/lib/config.ts
+
+uint64_t nowMs() {
+  struct timeval tv;
+  gettimeofday(&tv, nullptr);
+  return (uint64_t)tv.tv_sec * 1000ULL + tv.tv_usec / 1000;
+}
+
+bool clockSynced() { return time(nullptr) > 1700000000; }   // NTP has set the clock
+
 // The dashboard pushes commands/{id} = {cmd, by, ts}. The e-stop state itself comes
-// from control/estop, so here estop/resume commands are only logged and removed.
-// Other commands (feed, water_change) are left for features that are not built yet.
+// from control/estop, so estop/resume commands are only logged and removed.
+// feed: run it unless it is older than COMMAND_TTL_MS (pressed while the gateway was
+// offline), see dashboard/SCHEMA.md. water_change is left for a feature not built yet.
 void pollCommands() {
   if (!ensureToken()) return;
   String body;
@@ -243,9 +530,26 @@ void pollCommands() {
 
   for (JsonPair kv : doc.as<JsonObject>()) {
     const char *cmd = kv.value()["cmd"] | "";
+    const char *by  = kv.value()["by"] | "?";
+    String path = String("commands/") + kv.key().c_str();
+
     if (strcmp(cmd, "estop") == 0 || strcmp(cmd, "resume") == 0) {
-      Serial.printf(" COMMAND  : %s (by %s)\n", cmd, (const char *)(kv.value()["by"] | "?"));
-      firebaseSend("DELETE", String("commands/") + kv.key().c_str(), "");
+      Serial.printf(" COMMAND  : %s (by %s)\n", cmd, by);
+      firebaseSend("DELETE", path, "");
+    } else if (strcmp(cmd, "feed") == 0) {
+      if (!clockSynced()) continue;   // can't tell its age yet; NTP syncs within seconds
+      uint64_t ts = kv.value()["ts"] | (uint64_t)0;
+      bool tooOld = ts == 0 || nowMs() > ts + COMMAND_TTL_MS;
+      firebaseSend("DELETE", path, "");   // remove first, so a reboot mid-feed can't feed twice
+      if (tooOld) {
+        Serial.printf(" COMMAND  : feed (by %s) dropped - older than %lu s\n", by, (unsigned long)(COMMAND_TTL_MS / 1000));
+        continue;
+      }
+      // Portions picked on the dashboard; else settings/schedule/portions
+      int portions = kv.value()["portions"] | 0;
+      portions = portions > 0 ? constrain(portions, 1, FEEDER_MAX_PORTIONS) : readPortions();
+      String who = by;
+      feed(portions, who.c_str());
     }
   }
 }
@@ -371,6 +675,14 @@ void handleReading(NodeReading &r) {
     doc["lost"] = s->lost;
   }
   upload(r.nodeId, doc);
+
+  // ---- Alerts (water temp is not fitted on this node, so it is not checked) ----
+  checkFault("pH", phFault, phOk);
+  checkFault("Turbidity", turbFault, turbOk);
+  checkFault("TDS", tdsFault, tdsOk);
+  checkRange(PH_RANGE, phWatch, phOk, r.ph);
+  checkRange(TURB_RANGE, turbWatch, turbOk, r.turbidityNtu);
+  checkRange(TDS_RANGE, tdsWatch, tdsOk, r.tdsPpm);
 }
 
 // ---------- Setup ----------
@@ -381,7 +693,12 @@ void setup() {
   delay(300);
   Serial.println();
 
+  setupFeeder();
+  setupSonar(foodSonar);
+  setupSonar(waterSonar);
+
   connectWifi();
+  configTime(7 * 3600, 0, "pool.ntp.org", "time.google.com");   // real time for command expiry
 
   rxQueue = xQueueCreate(16, sizeof(NodeReading));
 
@@ -410,6 +727,13 @@ void setup() {
   }
   Serial.printf(" Pumps    : drain D%d, refill D%d (relay active %s)\n",
                 PIN_DRAIN, PIN_REFILL, RELAY_ACTIVE_LOW ? "LOW" : "HIGH");
+  Serial.printf(" Feeder   : servo D%d\n", PIN_FEEDER);
+  Serial.printf(" Sonar    : food trig D%d echo D%d, water trig D%d echo D%d\n",
+                foodSonar.trig, foodSonar.echo, waterSonar.trig, waterSonar.echo);
+  if (WiFi.status() == WL_CONNECTED && ensureToken()) {
+    reportFeeder(false);
+    raiseAlert("offline", "info", "Gateway started");
+  }
   lastRxMs = millis();
   lastControlOk = millis();
 }
@@ -438,8 +762,13 @@ void loop() {
   static uint32_t lastStatus = 0;
   if (lastStatus == 0 || millis() - lastStatus >= GATEWAY_STATUS_MS) {
     lastStatus = millis();
+    readLevels();
     uploadGatewayStatus();
   }
+
+  int off = updateWatch(nodeOffline, millis() - lastRxMs > NODE_OFFLINE_MS, 1);
+  if (off > 0) raiseAlert("offline", "crit", "Sensor node is offline (no data for " + String(NODE_OFFLINE_MS / 1000) + " s)");
+  if (off < 0) raiseAlert("offline", "info", "Sensor node is back online");
 
   static uint32_t lastWarn = 0;
   if (millis() - lastRxMs > NO_DATA_WARN_MS && millis() - lastWarn > NO_DATA_WARN_MS) {

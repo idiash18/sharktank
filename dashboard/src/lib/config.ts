@@ -49,12 +49,8 @@ export const METRICS: Record<MetricKey, MetricDef> = {
 
 export const METRIC_KEYS = Object.keys(METRICS) as MetricKey[];
 
-// VL53L0X on the gateway measures the distance from the sensor down to the
-// water surface. Measure these two once with a ruler and fill them in.
-export const AQUARIUM_LEVEL = {
-  emptyDistanceMm: 300, // distance when the tank is at the lowest safe level
-  fullDistanceMm: 40, // distance when the tank is full
-};
+// Aquarium / food levels: calibrated in the gateway firmware (AQUARIUM_EMPTY_MM,
+// AQUARIUM_FULL_MM, FOOD_EMPTY_MM, FOOD_FULL_MM in firmware/gateway-node/src/main.cpp).
 
 // How much of the fresh-water / waste container one water change uses.
 export const WATER_CHANGE_USES_PCT = 20;
