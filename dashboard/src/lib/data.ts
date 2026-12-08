@@ -67,18 +67,12 @@ export interface AiStatus {
   abnormal_share?: number;
   window?: number;
   auto?: boolean;
-  /** false while the gateway has fewer than 10 readings (no verdict yet) */
+  /** false while the gateway has fewer than 5 readings (no verdict yet) */
   ready?: boolean;
   /** what AI mode is doing about an anomaly (started / could not start / cooldown / switch pumps by hand) */
   auto_note?: string;
 }
 
-/** settings/ai: the dashboard's AI switch. */
-export interface AiSettings {
-  auto?: boolean;
-  by?: string;
-  ts?: number;
-}
 
 export interface DeviceState {
   on?: boolean;
@@ -241,7 +235,7 @@ export async function setEmergencyStop(on: boolean) {
   await sendCommand(on ? "estop" : "resume");
 }
 
-/** Manual on/off for a device; the gateway applies it unless e-stop is active. */
+/** Manual on/off for a device (or "ai" = AI mode); the gateway applies it unless e-stop is active. */
 export async function setDevice(id: string, on: boolean) {
   await set(ref(db, `control/${id}`), {
     on,
@@ -347,11 +341,4 @@ export async function setAlertPref(type: string, enabled: boolean) {
   await set(ref(db, `settings/alerts/${type}`), enabled);
 }
 
-/** AI mode: on = the gateway's on-device AI starts a water change when readings look abnormal. */
-export async function setAiAuto(on: boolean) {
-  await set(ref(db, "settings/ai"), {
-    auto: on,
-    by: auth.currentUser?.email ?? "dashboard",
-    ts: serverTimestamp(),
-  });
-}
+

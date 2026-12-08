@@ -50,7 +50,7 @@ export const METRICS: Record<MetricKey, MetricDef> = {
   },
   ph: {
     label: "pH", chartLabel: "pH", unit: "", decimals: 2,
-    min: 5.5, max: 8.5, safeLo: 6.5, safeHi: 7.5, stableBand: 0.2, goodWord: "Good", nearLowEdge: true,
+    min: 5, max: 9, safeLo: 6, safeHi: 8, stableBand: 0.2, goodWord: "Good", nearLowEdge: true,
   },
   tds: {
     label: "TDS", chartLabel: "TDS", unit: "ppm", decimals: 0,

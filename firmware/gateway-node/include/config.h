@@ -17,6 +17,7 @@ constexpr bool RELAY_ACTIVE_LOW = false;  // BA053 relay board, jumper on HIGH: 
 // ---------- Network ----------
 constexpr uint8_t     ESPNOW_CHANNEL       = 1;         // only used when Wi-Fi is not connected
 constexpr uint32_t    WIFI_CONNECT_MS      = 20000;     // how long boot waits for Wi-Fi
+constexpr uint32_t    WIFI_RETRY_MS        = 15000;     // while offline, try to join again this often
 constexpr long        TZ_OFFSET_S          = 7 * 3600;  // UTC+7: the feed schedule is local time
 constexpr const char *DASHBOARD_URL        = "https://shark-tank-83aaf.web.app";
 constexpr bool        DISCORD_PING_ON_CRIT = false;     // true = critical alerts also ping @here
@@ -76,17 +77,19 @@ constexpr uint32_t LEVEL_REPORT_MIN_MS = 2000;   // ...but not more often than t
 // margin: once alerting, the value must be this far back inside before "back to normal".
 // lo = 0 means no lower limit.
 struct Range { const char *name; float lo, hi, margin; const char *unit; int decimals; };
-constexpr Range PH_RANGE   = {"pH",         6.5, 7.5, 0.15, "",     2};
+constexpr Range PH_RANGE   = {"pH",         6.0, 8.0, 0.15, "",     2};
 constexpr Range TDS_RANGE  = {"TDS",        0,   400, 20,   " ppm", 0};
 constexpr Range TURB_RANGE = {"Turbidity",  0,   2000, 50,  " NTU", 0};   // uncalibrated sensor: clear water ~1,100-1,800
 constexpr Range TEMP_RANGE = {"Water temp", 24,  28,  0.3,  " C",   1};
 // ---------- E7: on-device AI (src/gateway/ai.cpp, model in include/model.h) ----------
-constexpr int      AI_WINDOW       = 30;     // judge the last 30 readings (~1 min at 2 s)
-constexpr int      AI_MIN_READINGS = 10;     // no verdict before this many
+constexpr int      AI_WINDOW       = 10;     // judge the last 10 readings (~20 s at 2 s)
+constexpr int      AI_MIN_READINGS = 5;      // no verdict before this many (~10 s after boot)
 constexpr float    AI_ALARM_SHARE  = 0.5f;   // anomaly when half of the window looks abnormal
 constexpr uint32_t AI_STATUS_MS    = 10000;  // upload ai/status this often (and on every change)
-constexpr uint32_t AI_AUTO_COOLDOWN_MS = 30UL * 60 * 1000;   // AI mode: at most one water change per 30 min
-constexpr uint32_t AI_AUTO_RETRY_MS    = 5UL * 60 * 1000;    // AI mode: retry this often if it could not start
+// AI mode (control/ai): the AI drives the drain / refill pumps
+constexpr uint32_t AI_SETTLE_MS    = 30000;  // after a water change: wait for fresh readings before another
+constexpr uint32_t AI_RETRY_MS     = 60000;  // a water change that could not start is tried again this often
+constexpr uint32_t AI_FRESH_MS     = 30000;  // an AI verdict older than this (node offline) is ignored
 
 constexpr uint8_t QUALITY_CONFIRM = 5;   // readings in a row (2 s apart, ~10 s) before alerting / clearing
 

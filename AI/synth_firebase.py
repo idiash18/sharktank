@@ -89,7 +89,7 @@ def generate():
 
     temp += -5.5 * ramp(6, 4, 1.0)                # heater failure, night of day 1
     turb += 1200 * ramp(20, 3)                    # dirty water after overfeeding (> 2000)
-    ph += -1.1 * ramp(31, 3)                      # pH crash
+    ph += -1.7 * ramp(31, 3)                      # pH crash (< 6)
     temp += 6.0 * ramp(38, 3, 1.0)                # overheating afternoon of day 2
     tds += 220 * ramp(50, 4)                      # TDS spike (wrong dosing)
     turb += 900 * ramp(57, 2)

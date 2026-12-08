@@ -130,9 +130,32 @@ void setup() {
   logLine("RTOS", "tasks control(4) rx(3) sensor(2) cloud(1) started");
 }
 
+// Auto-reconnect alone gives up when the hotspot was off at boot or stays off for a
+// while, so keep calling begin() until it is back.
+void keepWifi() {
+  static bool wasUp = WiFi.status() == WL_CONNECTED;
+  static uint32_t lastTry = millis();
+  bool up = WiFi.status() == WL_CONNECTED;
+  if (up != wasUp) {
+    if (up) logLine("WIFI", "back  IP %s  channel %d", WiFi.localIP().toString().c_str(), WiFi.channel());
+    else    logLine("WIFI", "lost - retrying every %lu s", (unsigned long)(WIFI_RETRY_MS / 1000));
+    wasUp = up;
+    lastTry = millis();
+  }
+  if (up || millis() - lastTry < WIFI_RETRY_MS) return;
+  lastTry = millis();
+  logLine("WIFI", "trying '%s' again...", WIFI_SSID);
+  WiFi.disconnect();
+  WiFi.begin(WIFI_SSID, WIFI_PASS);
+}
+
 // Stats for the report: stack margins (bytes never used), queue use, drops, ISR count
 void loop() {
-  vTaskDelay(pdMS_TO_TICKS(STATS_PERIOD_MS));
+  static uint32_t lastStats = millis();
+  vTaskDelay(pdMS_TO_TICKS(1000));
+  keepWifi();
+  if (millis() - lastStats < STATS_PERIOD_MS) return;
+  lastStats = millis();
   logLine("RTOS", "heap %lu B (min %lu) | stack free control %u rx %u sensor %u cloud %u | "
           "cloudQ %u/%d urgentQ %u/%d rxQ %u/%d | dropped jobs %lu readings %lu | echo ISR %lu",
           (unsigned long)ESP.getFreeHeap(), (unsigned long)ESP.getMinFreeHeap(),

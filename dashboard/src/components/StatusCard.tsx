@@ -2,7 +2,7 @@
 
 import { useState } from "react";
 import { COMMAND_TTL_MS, METRICS, type MetricKey } from "@/lib/config";
-import { sendCommand, setAiAuto, type AiStatus, type WaterChange } from "@/lib/data";
+import { sendCommand, setDevice, type AiStatus, type WaterChange } from "@/lib/data";
 import { fmtAgo, LEVEL_STYLE, type Level, type MetricEval } from "@/lib/format";
 import { Button, Modal, Switch } from "./ui";
 
@@ -21,7 +21,7 @@ export default function StatusCard({
   evals: Record<MetricKey, MetricEval>;
   extraItems: WatchItem[];
   ai: AiStatus | null;
-  /** settings/ai/auto: AI mode starts water changes by itself. */
+  /** control/ai.on: AI mode, the AI drives the drain / refill pumps. */
   aiAuto: boolean;
   waterChange: WaterChange | null;
   estopOn: boolean;
@@ -77,7 +77,7 @@ export default function StatusCard({
     setAiBusy(true);
     setAiError("");
     try {
-      await setAiAuto(on);
+      await setDevice("ai", on);
     } catch (e) {
       setAiError(e instanceof Error ? e.message : String(e));
     } finally {
@@ -191,7 +191,7 @@ export default function StatusCard({
           {aiState === "off"
             ? "The gateway has not sent an AI result in the last minute."
             : aiState === "checking"
-              ? `Collecting readings before the first verdict (${ai?.window ?? 0}/10).`
+              ? `Collecting readings before the first verdict (${ai?.window ?? 0}/5).`
               : aiState === "normal"
                 ? "The water readings look normal."
                 : waterChange?.running
@@ -199,7 +199,7 @@ export default function StatusCard({
                   : ai?.auto === aiAuto && ai?.auto_note
                     ? ai.auto_note
                     : aiAuto
-                      ? "AI mode is on: the gateway will start a water change."
+                      ? "AI mode is on: the AI will start a water change."
                       : "Turn the drain and refill pumps on by hand (Devices card), or switch AI mode on."}
         </p>
         {aiState !== "off" && aiState !== "checking" && typeof ai?.abnormal_share === "number" && (
@@ -210,9 +210,17 @@ export default function StatusCard({
         <div className="mt-4 flex items-center justify-between gap-3 border-t border-slate-200/70 pt-3">
           <div>
             <p className="text-sm font-medium text-slate-900">AI mode</p>
-            <p className="text-xs text-slate-500">{aiAuto ? "Auto water change when abnormal" : "Off: pumps are manual"}</p>
+            <p className="text-xs text-slate-500">
+              {aiAuto
+                ? aiLive && ai?.auto === false
+                  ? "Turning on… waiting for the gateway"
+                  : "AI drives the pumps"
+                : aiLive && ai?.auto === true
+                  ? "Turning off… waiting for the gateway"
+                  : "Off: pumps are manual"}
+            </p>
           </div>
-          <Switch checked={aiAuto} disabled={aiBusy} onChange={toggleAi} label="AI mode: automatic water change" />
+          <Switch checked={aiAuto} disabled={aiBusy || estopOn} onChange={toggleAi} label="AI mode: the AI drives the pumps" />
         </div>
         {aiError && <p className="mt-2 text-xs text-rose-600">Could not switch: {aiError}</p>}
       </div>

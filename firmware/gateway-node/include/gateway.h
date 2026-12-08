@@ -105,6 +105,7 @@ constexpr int NUM_PUMPS = 2;
 struct ActuatorCmd {
   enum Kind : uint8_t { CONTROL, FEED, WATER_CHANGE } kind;
   bool    estop;             // CONTROL: control/estop.on
+  bool    aiMode;            // CONTROL: control/ai.on - the AI drives the pumps
   bool    want[NUM_PUMPS];   // CONTROL: control/{pump}.on, same order as pumpId()
   uint8_t portions;          // FEED
   char    by[24];            // who pressed it (FEED, WATER_CHANGE)
@@ -122,6 +123,7 @@ struct WaterChangeState {
   bool     refilling;      // running: false = draining
   uint32_t startedMs;      // millis() of the last real start, 0 = never
   uint32_t refusedMs;      // millis() of the last "not started", 0 = never
+  uint32_t finishedMs;     // millis() of the last end (done or stopped), 0 = never
   char     refusal[96];    // why it did not start
 };
 WaterChangeState waterChangeState();
@@ -139,4 +141,5 @@ float calibratedTemp(float raw);         // rxTask: gateway DS18B20, raw -> cali
 // ---------- ai.cpp: on-device AI (E7) ----------
 void aiBegin();                                           // boot self-test against scikit-learn
 void aiCheck(float ph, float temp, float turb, float tds); // rxTask: one reading, NAN = sensor missing
-extern std::atomic<bool> aiAuto;   // settings/ai/auto: AI starts water changes by itself
+extern std::atomic<bool> aiAuto;   // control/ai.on (set by controlTask): the AI drives the pumps
+bool aiSaysAbnormal();             // latest verdict is "abnormal" and fresh (controlTask)

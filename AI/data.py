@@ -10,7 +10,7 @@ from pipeline import DEFAULT_FEATURES
 
 # Safe ranges used to label synthetic data (and rows that have no label).
 SAFE_RANGES = {
-    "ph": (6.5, 8.0),
+    "ph": (6.0, 8.0),
     "water_temp": (24.0, 32.0),
     "turbidity": (0.0, 2000.0), # uncalibrated sensor: clear water reads ~1,100-1,800
     "tds": (5.0, 300.0),        # ppm

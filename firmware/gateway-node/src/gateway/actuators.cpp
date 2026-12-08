@@ -21,6 +21,8 @@ static Pump pumps[NUM_PUMPS] = {
   {"refill", "Refill pump", PIN_REFILL, false, 0, false},
 };
 static bool     estopOn = false;
+static bool     aiMode = false;      // control/ai.on: the AI drives the drain / refill pumps
+std::atomic<bool> aiAuto{false};     // copy of aiMode for the AI's status text
 static uint32_t lastControlOk = 0;   // last control/ snapshot from Firebase
 
 const char *pumpId(int i) { return pumps[i].id; }
@@ -67,6 +69,7 @@ static Pump &drainPump = pumps[0], &refillPump = pumps[1];
 static struct {
   WcStep   step = WC_IDLE;
   int      startPct = 0, lowestPct = 0, drainToPct = 0;
+  bool     byAi = false;
   uint32_t stepSince = 0, metSince = 0, levelSeen = 0;
 } wc;
 
@@ -121,6 +124,7 @@ static void startWaterChange(const char *by) {
   wc.step = WC_DRAIN;
   wc.startPct = wc.lowestPct = pct;
   wc.drainToPct = drainTo;
+  wc.byAi = !strcmp(by, "AI");
   wc.stepSince = wc.levelSeen = millis();
   wc.metSince = 0;
   setPump(refillPump, false);
@@ -139,6 +143,9 @@ static void stopWaterChange(const char *problem) {   // nullptr = finished norma
     if (p->on) forceOff(*p, problem ? "Water change stopped" : "Water change done");
   wc.step = WC_IDLE;
   shareState();
+  taskENTER_CRITICAL(&wcMux);
+  wcShared.finishedMs = millis() | 1;
+  taskEXIT_CRITICAL(&wcMux);
   int replaced = wc.startPct - wc.lowestPct;
   if (problem) {
     logLine("WATER", "change stopped - %s", problem);
@@ -150,6 +157,16 @@ static void stopWaterChange(const char *problem) {   // nullptr = finished norma
                {{"Water level", levelBar(waterLevelPct())}});
   }
   reportWaterChange(!problem);
+}
+
+static void beginRefill(int pct) {
+  setPump(drainPump, false, "Water change: drained");
+  setPump(refillPump, true, "Water change: refilling");
+  wc.step = WC_REFILL;
+  wc.stepSince = millis();
+  wc.metSince = 0;
+  logLine("WATER", "drained to %d%% - refilling to %d%%", pct, wc.startPct);
+  reportWaterChange(false);
 }
 
 // controlTask, every loop while running
@@ -175,17 +192,39 @@ static void runWaterChange() {
   if (wc.metSince == 0) { wc.metSince = now; return; }
   if (now - wc.metSince < WC_CONFIRM_MS) return;
 
-  if (wc.step == WC_DRAIN) {
-    setPump(drainPump, false, "Water change: drained");
-    setPump(refillPump, true, "Water change: refilling");
-    wc.step = WC_REFILL;
-    wc.stepSince = now;
-    wc.metSince = 0;
-    logLine("WATER", "drained to %d%% - refilling to %d%%", pct, wc.startPct);
-    reportWaterChange(false);
-  } else {
-    stopWaterChange(nullptr);
+  if (wc.step == WC_DRAIN) beginRefill(pct);
+  else                     stopWaterChange(nullptr);
+}
+
+// ---------- AI mode (control/ai) ----------
+// On: abnormal -> water change (again after AI_SETTLE_MS if still abnormal); back to normal
+// while draining -> refill now. Off: any water change stops, pumps off, switches are manual.
+static void runAiMode() {
+  if (!aiMode || estopOn) return;
+  static uint32_t lastTry = 0;
+  bool bad = aiSaysAbnormal();
+  uint32_t now = millis();
+  if (wc.step == WC_IDLE) {
+    if (!bad) return;
+    WaterChangeState s = waterChangeState();
+    if (s.finishedMs && now - s.finishedMs < AI_SETTLE_MS) return;   // let fresh readings come in
+    if (lastTry && now - lastTry < AI_RETRY_MS) return;
+    lastTry = now;
+    startWaterChange("AI");
+  } else if (wc.step == WC_DRAIN && wc.byAi && !bad) {
+    logLine("AI", "readings normal again - stop draining, refill");
+    beginRefill(waterLevelPct());
   }
+}
+
+static void setAiMode(bool on, const char *by) {
+  if (on == aiMode) return;
+  aiMode = on;
+  aiAuto = on;
+  logLine("AI", "AI mode %s (by %s)", on ? "ON - the AI drives the pumps" : "OFF - pumps are manual", by);
+  if (wc.step != WC_IDLE) stopWaterChange(on ? "AI mode switched on" : "AI mode switched off");
+  for (Pump &p : pumps)
+    if (p.on) forceOff(p, on ? "AI mode on: the AI drives the pumps" : "AI mode off");
 }
 
 static void applyControl(const ActuatorCmd &c) {
@@ -202,8 +241,9 @@ static void applyControl(const ActuatorCmd &c) {
       for (Pump &p : pumps) reportPump(p);   // clears the "emergency stop" note
     }
   }
+  setAiMode(c.aiMode, "dashboard");
   if (estopOn) return;   // every switch is ignored during an e-stop
-  if (wc.step != WC_IDLE) return;   // the water change drives the pumps
+  if (wc.step != WC_IDLE || aiMode) return;   // the water change / the AI drives the pumps
 
   for (int i = 0; i < NUM_PUMPS; i++) {
     Pump &p = pumps[i];
@@ -310,6 +350,7 @@ void controlTask(void *) {
       else if (c.kind == ActuatorCmd::FEED)    feed(c.portions, c.by);
       else                                     startWaterChange(c.by);
     }
+    runAiMode();
     runWaterChange();
     checkPumpSafety();
     if (resyncDevices.exchange(false)) {   // E4: the dashboard may show a state from before the outage

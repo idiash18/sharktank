@@ -5,8 +5,8 @@
 //   reading -> missing sensor = training median -> [x, |x - median|] -> scale -> sigmoid
 //   last AI_WINDOW results -> share that look abnormal -> anomaly on/off
 //   -> ai/status for the dashboard + an alert when it turns on / off
-//   -> AI mode (settings/ai/auto): an anomaly starts a water change by itself,
-//      at most once per AI_AUTO_COOLDOWN_MS; otherwise the dashboard asks for the pumps by hand
+//   -> AI mode (control/ai): controlTask reads aiSaysAbnormal() and drives the pumps
+//      (actuators.cpp); off = the dashboard asks for the pumps to be switched by hand
 #include <math.h>
 #include "gateway.h"
 #include "model.h"
@@ -49,8 +49,15 @@ void aiBegin() {
 static uint8_t  recent[AI_WINDOW];   // 1 = that reading looked abnormal
 static int      filled = 0, head = 0, abnormalCount = 0;
 static Watch    aiWatch;
-static uint32_t lastStatus = 0, lastAutoRequest = 0;
-std::atomic<bool> aiAuto{false};
+static uint32_t lastStatus = 0;
+static std::atomic<bool>     abnormalNow{false};
+static std::atomic<uint32_t> verdictAt{0};   // millis() of the last verdict
+
+// controlTask: latest verdict, ignored once it is old (sensor node offline)
+bool aiSaysAbnormal() {
+  uint32_t at = verdictAt;
+  return abnormalNow && at && millis() - at < AI_FRESH_MS;
+}
 
 void aiCheck(float ph, float temp, float turb, float tds) {
   float x[MODEL_FEATURES] = {ph, temp, turb, tds}, contrib[MODEL_FEATURES];
@@ -82,39 +89,32 @@ void aiCheck(float ph, float temp, float turb, float tds) {
                          {"Model", "logistic regression on the gateway (ESP32)"}});
   if (e < 0) raiseAlert("ai", "info", "AI: readings look normal again");
 
-  // AI mode: the anomaly starts a water change. controlTask checks the level / e-stop and
-  // may refuse; the cooldown counts from a real start, a refusal is retried every 5 min.
   bool ready = filled >= AI_MIN_READINGS;
-  bool autoOn = aiAuto;
-  uint32_t now = millis();
-  WaterChangeState wcs = waterChangeState();
-  bool cooling = wcs.startedMs && now - wcs.startedMs < AI_AUTO_COOLDOWN_MS;
-  bool asked = lastAutoRequest && now - lastAutoRequest < AI_AUTO_RETRY_MS;
-  if (aiWatch.active && autoOn && !wcs.running && !cooling && !asked) {
-    lastAutoRequest = now;
-    logLine("AI", "anomaly + AI mode -> water change");
-    requestWaterChange("AI");
-    e = 1;   // upload ai/status now
-  }
+  abnormalNow = ready && aiWatch.active;
+  verdictAt = millis() | 1;
 
+  uint32_t now = millis();
   if (e == 0 && now - lastStatus < AI_STATUS_MS) return;
   lastStatus = now;
 
   // What AI mode is doing about it, for the dashboard
+  bool autoOn = aiAuto;
+  WaterChangeState wcs = waterChangeState();
   String note;
   if (aiWatch.active) {
     if (!autoOn)
       note = "Switch the drain and refill pumps on by hand to change the water.";
     else if (wcs.running)
       note = String("AI is changing the water (") + (wcs.refilling ? "refilling" : "draining") + ").";
-    else if (wcs.refusedMs && lastAutoRequest && (int32_t)(wcs.refusedMs - lastAutoRequest) >= 0)
+    else if (wcs.refusedMs && now - wcs.refusedMs < 2 * AI_RETRY_MS && (int32_t)(wcs.refusedMs - wcs.finishedMs) > 0)
       note = String("AI could not start a water change: ") + wcs.refusal + ". It tries again every " +
-             (AI_AUTO_RETRY_MS / 60000) + " min.";
-    else if (cooling)
-      note = "AI changed the water " + String((now - wcs.startedMs) / 60000) + " min ago; the next change is allowed after " +
-             (AI_AUTO_COOLDOWN_MS / 60000) + " min.";
+             (AI_RETRY_MS / 1000) + " s.";
+    else if (wcs.finishedMs && now - wcs.finishedMs < AI_SETTLE_MS)
+      note = "AI just changed the water; checking the new readings.";
     else
       note = "AI is starting a water change.";
+  } else if (autoOn && wcs.running) {
+    note = "Readings are normal again; AI is refilling.";
   }
   String summary = !ready         ? "On-device AI is collecting readings (" + String(filled) + "/" + AI_MIN_READINGS + ")."
                  : aiWatch.active ? "On-device AI: " + String(pct) + "% of the last " + filled + " readings look unusual" + why + ". " + note

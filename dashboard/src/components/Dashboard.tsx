@@ -22,7 +22,6 @@ import {
   useLastChildren,
   useServerNow,
   useValue,
-  type AiSettings,
   type AiStatus,
   type Alert,
   type ControlState,
@@ -131,7 +130,6 @@ function LiveDashboard({ email }: { email: string }) {
   const gateway = useValue<GatewayLatest>(`latest/${GATEWAY_ID}`).data;
   const history = useHistory(NODE_ID);
   const ai = useValue<AiStatus>("ai/status").data;
-  const aiSettings = useValue<AiSettings>("settings/ai").data;
   const devices = useValue<Record<string, DeviceState>>("devices").data;
   const control = useValue<ControlState>("control").data;
   const schedule = useValue<Schedule>("settings/schedule").data;
@@ -175,6 +173,8 @@ function LiveDashboard({ email }: { email: string }) {
     extra.push({ level: food < FOOD_LOW_PCT ? "bad" : "watch", text: "the food container is low" });
 
   const estopOn = !!control?.estop?.on;
+  // control/ai.on: AI mode, the gateway's AI drives the drain / refill pumps
+  const aiModeOn = !!(control?.ai as { on?: boolean } | undefined)?.on;
 
   return (
     <main className="mx-auto w-full max-w-7xl space-y-5 px-4 py-6 sm:px-6 lg:py-8">
@@ -191,7 +191,7 @@ function LiveDashboard({ email }: { email: string }) {
         evals={evals}
         extraItems={extra}
         ai={ai}
-        aiAuto={!!aiSettings?.auto}
+        aiAuto={aiModeOn}
         waterChange={waterChange}
         estopOn={estopOn}
         nodeStaleMs={nodeStale ? nodeAgeMs : null}
@@ -210,7 +210,7 @@ function LiveDashboard({ email }: { email: string }) {
       </div>
 
       <div className="grid gap-5 md:grid-cols-2 xl:grid-cols-3">
-        <DevicesCard devices={devices} control={control} estopOn={estopOn} now={now} />
+        <DevicesCard devices={devices} control={control} estopOn={estopOn} aiModeOn={aiModeOn} now={now} />
         <ScheduleCard schedule={schedule} feedLog={feedLog} waterChange={waterChange} now={now} />
         <AlertsCard alerts={alerts} now={now} />
       </div>
