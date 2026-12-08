@@ -39,9 +39,11 @@ struct StoredReading {
   char     node[8];
   uint32_t seq, rx, lost;
   float    ph, temp, turb, tds, phV, turbV, tdsV;
-  uint8_t  ok;          // bit 0 temp, 1 pH, 2 turbidity, 3 TDS
+  uint8_t  ok;          // bit 0 temp, 1 pH, 2 turbidity, 3 TDS, 4 tempRaw valid
   bool     hasStats;    // rx/lost are valid
+  float    tempRaw;     // DS18B20 before calibration; uses old padding, so the size is unchanged
 };
+static_assert(sizeof(StoredReading) == 72, "StoredReading size changed: old /e4buf.bin would be misread");
 
 // Created with `new` by the sender; cloudTask deletes it after running it.
 struct CloudJob {
@@ -129,9 +131,10 @@ void        controlTask(void *);
 bool nodeRxBegin();   // start ESP-NOW; false = failed
 void rxTask(void *);
 
-// ---------- calibration.cpp: pH / TDS / turbidity calibration from the dashboard ----------
+// ---------- calibration.cpp: pH / TDS / turbidity / temperature calibration from the dashboard ----------
 void pollCalibration();                  // cloudTask: read settings/calibration
 void applyCalibration(NodeReading &r);   // rxTask: calibrate one reading (faulty sensors left alone)
+float calibratedTemp(float raw);         // rxTask: gateway DS18B20, raw -> calibrated °C
 
 // ---------- ai.cpp: on-device AI (E7) ----------
 void aiBegin();                                           // boot self-test against scikit-learn

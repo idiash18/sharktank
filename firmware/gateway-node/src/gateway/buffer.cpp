@@ -95,6 +95,7 @@ void readingToJson(const StoredReading &s, JsonObject o) {
   o["seq"]  = s.seq;
   if (phOk)   o["ph"] = s.ph;
   if (tempOk) o["water_temp"] = s.temp;
+  if (tempOk && (s.ok & 16)) o["temp_raw"] = s.tempRaw;   // older stored records have no raw value
   if (turbOk) o["turbidity"] = s.turb;
   if (tdsOk)  o["tds"] = s.tds;
   o["ph_v"]    = s.phV;

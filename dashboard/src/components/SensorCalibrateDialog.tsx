@@ -5,8 +5,10 @@ import {
   phPoints,
   resetCalibration,
   savePhPoints,
+  saveTempPoints,
   saveTurbPoints,
   setTdsK,
+  tempPoints,
   turbPoints,
   type CalibrationSettings,
   type CalSensor,
@@ -15,16 +17,17 @@ import {
 import { fmtNumber } from "@/lib/format";
 import { Button, Modal } from "./ui";
 
-// Calibrate pH / TDS / turbidity from the dashboard. Values go to settings/calibration;
+// Calibrate pH / TDS / turbidity / temperature from the dashboard. Values go to settings/calibration;
 // the gateway reads them within ~10 s and uses them for everything it uploads.
 
 const PH_BUFFERS = [4.01, 6.86, 9.18];
 const MAX_POINTS = 6; // same as CAL_MAX_POINTS in the gateway
 
-const INFO: Record<CalSensor, { title: string; volt: "ph_v" | "tds_v" | "turb_v"; value: "ph" | "tds" | "turbidity"; ok: "ph_ok" | "tds_ok" | "turb_ok"; unit: string; decimals: number }> = {
+const INFO: Record<CalSensor, { title: string; volt: "ph_v" | "tds_v" | "turb_v" | "temp_raw"; value: "ph" | "tds" | "turbidity" | "water_temp"; ok: "ph_ok" | "tds_ok" | "turb_ok" | "temp_ok"; unit: string; decimals: number }> = {
   ph: { title: "Calibrate pH", volt: "ph_v", value: "ph", ok: "ph_ok", unit: "", decimals: 2 },
   tds: { title: "Calibrate TDS", volt: "tds_v", value: "tds", ok: "tds_ok", unit: "ppm", decimals: 0 },
   turbidity: { title: "Calibrate turbidity", volt: "turb_v", value: "turbidity", ok: "turb_ok", unit: "NTU", decimals: 1 },
+  temperature: { title: "Calibrate water temperature", volt: "temp_raw", value: "water_temp", ok: "temp_ok", unit: "°C", decimals: 2 },
 };
 
 export default function SensorCalibrateDialog({ sensor, node, live, cal, onClose }: {
@@ -37,15 +40,20 @@ export default function SensorCalibrateDialog({ sensor, node, live, cal, onClose
   const info = INFO[sensor];
   const volt = node?.[info.volt];
   const value = node?.[info.value];
+  const isTemp = sensor === "temperature";
   const faulty = node?.[info.ok] === false;
-  const hasVolt = typeof volt === "number" && Number.isFinite(volt) && volt > 0.05 && volt < 5.5;
+  // temperature: the raw DS18B20 reading in °C (-127 / 85 = sensor error, never uploaded)
+  const hasVolt =
+    typeof volt === "number" && Number.isFinite(volt) && (isTemp ? volt > -20 && volt < 80 : volt > 0.05 && volt < 5.5);
   // Why the "Set" buttons are disabled, if they are
   const blocked = !live
     ? "The sensor node is offline – no live reading to calibrate with."
     : faulty
       ? "This sensor reports a fault (unplugged?) – fix it before calibrating."
       : !hasVolt
-        ? "No valid voltage from this sensor yet."
+        ? isTemp
+          ? "No raw temperature yet – flash the new gateway firmware and wait for a reading."
+          : "No valid voltage from this sensor yet."
         : "";
 
   const [busy, setBusy] = useState(false);
@@ -54,6 +62,7 @@ export default function SensorCalibrateDialog({ sensor, node, live, cal, onClose
   const [customPh, setCustomPh] = useState("");
   const [refPpm, setRefPpm] = useState("");
   const [customNtu, setCustomNtu] = useState("");
+  const [customC, setCustomC] = useState("");
 
   async function run(fn: () => Promise<void>, msg: string) {
     setBusy(true);
@@ -106,11 +115,25 @@ export default function SensorCalibrateDialog({ sensor, node, live, cal, onClose
     run(() => saveTurbPoints([...others, { v: volt!, ntu }]), `Saved ${volt!.toFixed(3)} V = ${ntu} NTU`);
   }
 
+  // ---- Temperature ----
+  const cPoints = tempPoints(cal).sort((a, b) => a.c - b.c);
+  function setTemp(c: number) {
+    if (!hasVolt || blocked) return setError(blocked);
+    if (!Number.isFinite(c) || c < 0 || c > 50) return setError("Temperature must be between 0 and 50 °C.");
+    const others = cPoints.filter((p) => Math.abs(p.c - c) >= 0.005); // replaces a point with the same °C
+    const clash = others.find((p) => Math.abs(p.raw - volt!) < 0.01);
+    if (clash) return setError(`Same raw reading as the ${clash.c} °C point – use water at another temperature.`);
+    if (others.length >= MAX_POINTS) return setError(`At most ${MAX_POINTS} points – delete one first.`);
+    run(() => saveTempPoints([...others, { raw: volt!, c }]), `Saved raw ${volt!.toFixed(2)} °C = ${c} °C`);
+  }
+
   return (
     <Modal open onClose={onClose} title={info.title} footer={<Button onClick={onClose}>Done</Button>}>
       <dl className="grid grid-cols-[auto_1fr] gap-x-4 gap-y-1 rounded-lg bg-slate-50 p-3">
-        <dt className="text-slate-500">Raw voltage now</dt>
-        <dd className="font-semibold tabular-nums text-slate-900">{hasVolt ? `${volt!.toFixed(3)} V` : "–"}</dd>
+        <dt className="text-slate-500">{isTemp ? "Raw reading now" : "Raw voltage now"}</dt>
+        <dd className="font-semibold tabular-nums text-slate-900">
+          {!hasVolt ? "–" : isTemp ? `${volt!.toFixed(2)} °C` : `${volt!.toFixed(3)} V`}
+        </dd>
         <dt className="text-slate-500">Calibrated value</dt>
         <dd className="font-semibold tabular-nums text-slate-900">
           {fmtNumber(value, info.decimals)} {info.unit}
@@ -253,12 +276,62 @@ export default function SensorCalibrateDialog({ sensor, node, live, cal, onClose
         </>
       )}
 
+      {sensor === "temperature" && (
+        <>
+          <p className="mt-4">
+            Put the probe next to a reference thermometer, wait until the reading is steady, then enter the
+            thermometer&apos;s temperature.
+          </p>
+          <form
+            className="mt-2 flex items-center gap-2"
+            onSubmit={(e) => {
+              e.preventDefault();
+              setTemp(Number(customC));
+            }}
+          >
+            <span className="text-slate-600">Set current as</span>
+            <input
+              type="number"
+              step="0.1"
+              min={0}
+              max={50}
+              value={customC}
+              onChange={(e) => setCustomC(e.target.value)}
+              className="w-24 rounded-lg border border-slate-300 px-2.5 py-1.5 text-sm tabular-nums text-slate-900"
+            />
+            <span className="text-slate-600">°C</span>
+            <Button type="submit" variant="primary" disabled={busy || !!blocked || !customC}>Set</Button>
+          </form>
+          <p className="mt-4 text-xs font-semibold tracking-wider text-slate-500">SAVED POINTS</p>
+          {cPoints.length === 0 ? (
+            <p className="mt-1 text-slate-400">None – using the raw sensor reading.</p>
+          ) : (
+            <ul className="mt-1 space-y-1">
+              {cPoints.map((p) => (
+                <li key={p.c} className="flex items-center justify-between rounded-lg bg-white px-3 py-1.5 ring-1 ring-slate-200">
+                  <span className="tabular-nums">{p.c} °C = raw {p.raw.toFixed(2)} °C</span>
+                  <button
+                    type="button"
+                    disabled={busy}
+                    onClick={() => run(() => saveTempPoints(cPoints.filter((x) => x !== p)), `Deleted ${p.c} °C`)}
+                    className="text-xs text-slate-400 hover:text-rose-600"
+                  >
+                    Delete
+                  </button>
+                </li>
+              ))}
+            </ul>
+          )}
+          {cPoints.length === 1 && <p className="mt-1 text-xs text-slate-500">1 point: a fixed offset is added to the raw reading.</p>}
+        </>
+      )}
+
       <div className="mt-4 border-t border-slate-100 pt-3">
         <Button
           variant="ghost"
           className="-ml-3"
           disabled={busy}
-          onClick={() => run(() => resetCalibration(sensor), "Back to the default curve")}
+          onClick={() => run(() => resetCalibration(sensor), isTemp ? "Back to the raw sensor reading" : "Back to the default curve")}
         >
           Reset to default
         </Button>

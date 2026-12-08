@@ -34,6 +34,7 @@ export interface NodeLatest {
   ph_v?: number; // raw module voltages, used for calibration
   tds_v?: number;
   turb_v?: number;
+  temp_raw?: number; // gateway DS18B20 before calibration (°C)
   rx?: number;
   lost?: number;
 }
@@ -268,6 +269,11 @@ export interface CalibrationSettings {
   tds?: { k?: number; ts?: number };
   // clear_v: old format, read as the point {v: clear_v, ntu: 0}
   turbidity?: { points?: TurbPoint[] | Record<string, TurbPoint>; clear_v?: number; ts?: number };
+  temperature?: { points?: TempPoint[] | Record<string, TempPoint>; ts?: number };
+}
+export interface TempPoint {
+  raw: number; // temp_raw (DS18B20 °C before calibration)
+  c: number; // the real temperature (reference thermometer)
 }
 export interface TurbPoint {
   v: number; // turb_v (module volts) measured in the sample
@@ -309,6 +315,21 @@ export async function saveTurbPoints(points: TurbPoint[]) {
     .sort((a, b) => a.ntu - b.ntu)
     .map((p) => ({ v: Math.round(p.v * 1000) / 1000, ntu: Math.round(p.ntu * 10) / 10 }));
   await set(ref(db, "settings/calibration/turbidity"), clean.length ? { points: clean, ts: serverTimestamp() } : null);
+}
+
+export function tempPoints(c: CalibrationSettings | null | undefined): TempPoint[] {
+  const p = c?.temperature?.points;
+  if (!p) return [];
+  return (Array.isArray(p) ? p : Object.values(p)).filter(
+    (x) => x && typeof x.raw === "number" && typeof x.c === "number",
+  );
+}
+
+export async function saveTempPoints(points: TempPoint[]) {
+  const clean = [...points]
+    .sort((a, b) => a.c - b.c)
+    .map((p) => ({ raw: Math.round(p.raw * 100) / 100, c: Math.round(p.c * 100) / 100 }));
+  await set(ref(db, "settings/calibration/temperature"), clean.length ? { points: clean, ts: serverTimestamp() } : null);
 }
 
 /** Back to the node's default curve. TDS keeps k = 1 (no date = not calibrated). */

@@ -3,6 +3,7 @@
 //   tds:       {k}                        tds = uncalibrated tds * k
 //   turbidity: {points: [{v, ntu}, ...]}  module voltage (turb_v) in water of known NTU
 //              (old format {clear_v} still works: it is the point {v: clear_v, ntu: 0})
+//   temperature: {points: [{raw, c}, ...]} gateway DS18B20 raw reading (temp_raw) at a known temperature
 // cloudTask reads it, rxTask applies it before upload, history and alerts.
 // Missing calibration = node values unchanged. Raw voltages are uploaded as they are.
 #include <utility>
@@ -52,6 +53,7 @@ struct Calib {
   CalPoints ph;
   float     tdsK = 1;   // 1 = not calibrated
   CalPoints turb;
+  CalPoints temp;   // v = raw °C, y = true °C
 };
 static Calib calib;              // written by cloudTask, read by rxTask: copied under calibMux
 static portMUX_TYPE calibMux = portMUX_INITIALIZER_UNLOCKED;
@@ -118,11 +120,26 @@ void pollCalibration() {
   if (c.turb.n == 0) c.turb.add(turb["clear_v"] | NAN, 0, 0, 3000);   // old format
   c.turb.sort();
 
+  forEachPoint(doc["temperature"]["points"], [&](JsonVariantConst p) { c.temp.add(p["raw"] | NAN, p["c"] | NAN, 0, 50); });
+  c.temp.sort();
+
   taskENTER_CRITICAL(&calibMux);
-  bool changed = c.ph != calib.ph || c.tdsK != calib.tdsK || c.turb != calib.turb;
+  bool changed = c.ph != calib.ph || c.tdsK != calib.tdsK || c.turb != calib.turb || c.temp != calib.temp;
   calib = c;
   taskEXIT_CRITICAL(&calibMux);
-  if (changed) logLine("CALIB", "pH %d point(s), TDS k %.3f, turbidity %d point(s)", c.ph.n, c.tdsK, c.turb.n);
+  if (changed) logLine("CALIB", "pH %d point(s), TDS k %.3f, turbidity %d point(s), temp %d point(s)",
+                       c.ph.n, c.tdsK, c.turb.n, c.temp.n);
+}
+
+// No points: raw unchanged. 1 point: offset. 2+ points: lines between neighbours, ends extended.
+float calibratedTemp(float raw) {
+  CalPoints p;
+  taskENTER_CRITICAL(&calibMux);
+  p = calib.temp;
+  taskEXIT_CRITICAL(&calibMux);
+  if (p.n == 0) return raw;
+  if (p.n == 1) return raw + (p.y[0] - p.v[0]);
+  return p.interpolate(raw);
 }
 
 void applyCalibration(NodeReading &r) {

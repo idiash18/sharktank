@@ -7,8 +7,8 @@ import { fmtDayDate, fmtNumber, fmtTime, LEVEL_STYLE, type MetricEval } from "@/
 import SensorCalibrateDialog from "./SensorCalibrateDialog";
 import { Card, Pill } from "./ui";
 
-// Tiles that can be calibrated from the dashboard (water temp is a DS18B20: no calibration)
-const CAL_SENSOR: Partial<Record<MetricKey, CalSensor>> = { ph: "ph", tds: "tds", turbidity: "turbidity" };
+// Tiles that can be calibrated from the dashboard
+const CAL_SENSOR: Record<MetricKey, CalSensor> = { water_temp: "temperature", ph: "ph", tds: "tds", turbidity: "turbidity" };
 
 export default function WaterQuality({ node, gateway, evals, live }: {
   node: NodeLatest | null;
@@ -37,8 +37,8 @@ export default function WaterQuality({ node, gateway, evals, live }: {
             k={k}
             value={node?.[k]}
             ev={evals[k]}
-            calTs={CAL_SENSOR[k] ? cal?.[CAL_SENSOR[k]!]?.ts : undefined}
-            onCalibrate={CAL_SENSOR[k] ? () => setCalibrating(CAL_SENSOR[k]!) : undefined}
+            calTs={cal?.[CAL_SENSOR[k]]?.ts}
+            onCalibrate={() => setCalibrating(CAL_SENSOR[k])}
           />
         ))}
       </div>

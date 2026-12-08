@@ -63,9 +63,11 @@ static void handleReading(NodeReading &r) {
   NodeStats *s = statsFor(r.nodeId);
   if (s) countSeq(*s, r.seq);
 
-  // Water temp comes from the gateway's probe; redo the node's TDS (it assumed 25 °C)
-  float t;
-  if (getWaterTemp(t)) {
+  // Water temp comes from the gateway's probe (-127 / 85 °C errors are never stored, so it
+  // goes stale -> fault). Calibrate it, then redo the node's TDS (it assumed 25 °C).
+  float raw, t = NAN;
+  if (getWaterTemp(raw)) {
+    t = calibratedTemp(raw);
     r.waterTempC = t;
     r.flags &= ~FLAG_TEMP_FAIL;
     if (!(r.flags & FLAG_TDS_FAIL)) r.tdsPpm = voltageToTDS(r.tdsVolt, t);
@@ -94,7 +96,8 @@ static void handleReading(NodeReading &r) {
   rec.seq = r.seq;
   rec.ph = r.ph;     rec.temp = r.waterTempC;  rec.turb = r.turbidityNtu;  rec.tds = r.tdsPpm;
   rec.phV = r.phVolt; rec.turbV = r.turbVolt;  rec.tdsV = r.tdsVolt;
-  rec.ok = (tempOk ? 1 : 0) | (phOk ? 2 : 0) | (turbOk ? 4 : 0) | (tdsOk ? 8 : 0);
+  rec.ok = (tempOk ? 1 : 0) | (phOk ? 2 : 0) | (turbOk ? 4 : 0) | (tdsOk ? 8 : 0) | (tempOk ? 16 : 0);
+  rec.tempRaw = tempOk ? raw : 0;
   if (s) {
     rec.hasStats = true;
     rec.rx = s->received;
