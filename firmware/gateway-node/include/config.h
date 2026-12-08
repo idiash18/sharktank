@@ -31,6 +31,12 @@ constexpr uint32_t FEED_SCHEDULE_POLL_MS = 20000;   // check settings/schedule/f
 constexpr uint64_t COMMAND_TTL_MS        = 60000;   // older commands are dropped (= dashboard config.ts)
 constexpr uint32_t SAFETY_CHECK_MS       = 200;     // controlTask checks the pump timers this often
 constexpr uint32_t PUMP_MAX_RUN_MS       = 5UL * 60 * 1000;  // a pump never runs longer in one go
+// Water change ("Change water now"): drain to WC_DRAIN_TO_PCT, refill to the level it started at
+constexpr int      WC_DRAIN_TO_PCT = 80;                // drain until the aquarium is at this %
+constexpr int      WC_REFILL_TOL   = 2;                 // refill target = start % - this (sensor noise)
+constexpr uint32_t WC_STEP_MAX_MS  = 3UL * 60 * 1000;   // drain or refill taking longer = stop (leak / dry pump)
+constexpr uint32_t WC_CONFIRM_MS   = 2000;              // level must stay at the target this long
+constexpr uint32_t WC_NO_LEVEL_MS  = 10000;             // no level reading this long = stop
 constexpr uint32_t FAILSAFE_MS           = 30000;   // pumps off when Firebase is unreachable this long
 constexpr uint32_t TEMP_STALE_MS         = 30000;   // an older water temperature is not used
 constexpr uint32_t TOKEN_LIFETIME_MS     = 50UL * 60 * 1000;  // Firebase tokens last 60 min; renew at 50
@@ -70,7 +76,7 @@ constexpr uint32_t LEVEL_REPORT_MIN_MS = 2000;   // ...but not more often than t
 struct Range { const char *name; float lo, hi, margin; const char *unit; int decimals; };
 constexpr Range PH_RANGE   = {"pH",         6.5, 7.5, 0.15, "",     2};
 constexpr Range TDS_RANGE  = {"TDS",        0,   400, 20,   " ppm", 0};
-constexpr Range TURB_RANGE = {"Turbidity",  0,   10,  1,    " NTU", 1};
+constexpr Range TURB_RANGE = {"Turbidity",  0,   2000, 50,  " NTU", 0};   // uncalibrated sensor: clear water ~1,100-1,800
 constexpr Range TEMP_RANGE = {"Water temp", 24,  28,  0.3,  " C",   1};
 // ---------- E7: on-device AI (src/gateway/ai.cpp, model in include/model.h) ----------
 constexpr int      AI_WINDOW       = 30;     // judge the last 30 readings (~1 min at 2 s)

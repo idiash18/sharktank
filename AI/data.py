@@ -12,7 +12,7 @@ from pipeline import DEFAULT_FEATURES
 SAFE_RANGES = {
     "ph": (6.5, 8.0),
     "water_temp": (24.0, 32.0),
-    "turbidity": (0.0, 700.0),  # uncalibrated sensor: clear water reads ~500-600
+    "turbidity": (0.0, 2000.0), # uncalibrated sensor: clear water reads ~1,100-1,800
     "tds": (5.0, 300.0),        # ppm
 }
 

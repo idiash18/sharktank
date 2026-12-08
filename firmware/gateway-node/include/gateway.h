@@ -93,17 +93,18 @@ struct LevelCal { long emptyMm, fullMm; };   // sensor distance (mm) at empty / 
 bool setLevelCalibration(const LevelCal &aquarium, const LevelCal &food);   // true = changed
 void sensorsSetup();
 bool getWaterTemp(float &t);
+int  waterLevelPct();   // aquarium % full, -1 = no echo / not calibrated
 void sensorTask(void *);
 
 // ---------- actuators.cpp: pumps, feeder ----------
 constexpr int NUM_PUMPS = 2;
 
 struct ActuatorCmd {
-  enum Kind : uint8_t { CONTROL, FEED } kind;
+  enum Kind : uint8_t { CONTROL, FEED, WATER_CHANGE } kind;
   bool    estop;             // CONTROL: control/estop.on
   bool    want[NUM_PUMPS];   // CONTROL: control/{pump}.on, same order as pumpId()
   uint8_t portions;          // FEED
-  char    by[24];            // who pressed it
+  char    by[24];            // who pressed it (FEED, WATER_CHANGE)
 };
 
 extern std::atomic<bool> resyncDevices;   // cloud is back: report the real pump/feeder state

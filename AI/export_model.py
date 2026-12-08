@@ -23,12 +23,12 @@ OUT = HERE.parent / "firmware" / "gateway-node" / "include" / "model.h"
 
 # Test readings: ph, water_temp, turbidity, tds (NaN = sensor missing)
 TESTS = [
-    (7.2, 27.0, 550.0, 180.0),    # healthy
-    (7.2, 22.0, 550.0, 180.0),    # too cold
-    (6.0, 27.0, 550.0, 180.0),    # pH crash
-    (7.2, 27.0, 1200.0, 180.0),   # dirty water
-    (7.2, 27.0, 550.0, 380.0),    # TDS high
-    (7.2, float("nan"), 550.0, 180.0),   # temp sensor missing
+    (7.2, 27.0, 1300.0, 180.0),   # healthy (uncalibrated turbidity: clear water ~1,300)
+    (7.2, 22.0, 1300.0, 180.0),   # too cold
+    (6.0, 27.0, 1300.0, 180.0),   # pH crash
+    (7.2, 27.0, 2500.0, 180.0),   # dirty water
+    (7.2, 27.0, 1300.0, 380.0),   # TDS high
+    (7.2, float("nan"), 1300.0, 180.0),   # temp sensor missing
 ]
 
 

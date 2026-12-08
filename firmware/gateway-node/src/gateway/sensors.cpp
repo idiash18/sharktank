@@ -157,6 +157,8 @@ static int percent(const Level &l) {
   return constrain((int)lroundf(p), 0, 100);
 }
 
+int waterLevelPct() { return percent(water); }   // controlTask (water change)
+
 static void checkLevel(Level &l) {
   int pct = percent(l);
   if (pct < 0) return;   // "low" needs a %

@@ -57,8 +57,9 @@ export const METRICS: Record<MetricKey, MetricDef> = {
     min: 0, max: 600, safeLo: 0, safeHi: 400, stableBand: 10, goodWord: "Good", nearLowEdge: false,
   },
   turbidity: {
-    label: "Turbidity", chartLabel: "Clarity", unit: "NTU", decimals: 1,
-    min: 0, max: 25, safeLo: 0, safeHi: 10, stableBand: 1, goodWord: "Good", nearLowEdge: false,
+    label: "Turbidity", chartLabel: "Clarity", unit: "NTU", decimals: 0,
+    // uncalibrated sensor: clear water reads ~1,100-1,800 (keep = TURB_RANGE in gateway config.h)
+    min: 0, max: 2500, safeLo: 0, safeHi: 2000, stableBand: 25, goodWord: "Good", nearLowEdge: false,
   },
 };
 

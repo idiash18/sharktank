@@ -171,6 +171,13 @@ static void pollControl() {
   if (xQueueSend(actuatorQueue, &c, 0) != pdTRUE) logLine("RTOS", "actuatorQueue full - control snapshot dropped");
 }
 
+static void requestWaterChange(const char *by) {
+  ActuatorCmd c = {};
+  c.kind = ActuatorCmd::WATER_CHANGE;
+  strlcpy(c.by, by, sizeof(c.by));
+  if (xQueueSend(actuatorQueue, &c, pdMS_TO_TICKS(1000)) != pdTRUE) logLine("RTOS", "actuatorQueue full - water change dropped");
+}
+
 static void requestFeed(int portions, const char *by) {
   ActuatorCmd c = {};
   c.kind = ActuatorCmd::FEED;
@@ -188,7 +195,7 @@ static int readPortions() {
 }
 
 // commands/{id} = {cmd, by, ts, portions?}. estop/resume are only logged (the state is in
-// control/estop). feed runs unless older than COMMAND_TTL_MS (pressed while offline).
+// control/estop). feed / water_change run unless older than COMMAND_TTL_MS (pressed while offline).
 static void pollCommands() {
   String body;
   if (firebaseSend("GET", "commands", "", &body) != 200) return;
@@ -203,16 +210,20 @@ static void pollCommands() {
     if (!strcmp(cmd, "estop") || !strcmp(cmd, "resume")) {
       logLine("COMMAND", "%s (by %s)", cmd, by);
       firebaseSend("DELETE", path, "");
-    } else if (!strcmp(cmd, "feed")) {
+    } else if (!strcmp(cmd, "feed") || !strcmp(cmd, "water_change")) {
       if (!clockSynced()) continue;   // can't tell its age yet
       uint64_t ts = kv.value()["ts"] | (uint64_t)0;
-      firebaseSend("DELETE", path, "");   // remove first, so a reboot mid-feed can't feed twice
+      firebaseSend("DELETE", path, "");   // remove first, so a reboot can't run it twice
       if (ts == 0 || nowMs() > ts + COMMAND_TTL_MS) {
-        logLine("COMMAND", "feed (by %s) dropped - older than %lu s", by, (unsigned long)(COMMAND_TTL_MS / 1000));
+        logLine("COMMAND", "%s (by %s) dropped - older than %lu s", cmd, by, (unsigned long)(COMMAND_TTL_MS / 1000));
         continue;
       }
-      int portions = kv.value()["portions"] | 0;
-      requestFeed(portions > 0 ? constrain(portions, 1, FEEDER_MAX_PORTIONS) : readPortions(), by);
+      if (!strcmp(cmd, "water_change")) {
+        requestWaterChange(by);
+      } else {
+        int portions = kv.value()["portions"] | 0;
+        requestFeed(portions > 0 ? constrain(portions, 1, FEEDER_MAX_PORTIONS) : readPortions(), by);
+      }
     }
   }
 }

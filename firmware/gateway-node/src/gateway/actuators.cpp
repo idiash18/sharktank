@@ -2,6 +2,7 @@
 //  Dashboard switch -> control/{drain|refill} = {on, by, ts}
 //  Dashboard e-stop -> control/estop = {on, by, ts}
 //  Gateway reports  -> devices/{drain|refill|feeder} = {on, note?, ts}
+//  Change water now -> commands/ -> water change below -> water_change = {running, step, last_at, last_pct}
 #include <ESP32Servo.h>
 #include "gateway.h"
 
@@ -57,6 +58,107 @@ static void forceOff(Pump &p, const char *note) {
   queueClearControl(p);
 }
 
+// ---------- Water change ----------
+// Drain until the aquarium is at WC_DRAIN_TO_PCT, then refill to the level it started at.
+// Dashboard pump switches are ignored meanwhile. Stops on e-stop, Firebase failsafe, a lost
+// level reading or a step taking longer than WC_STEP_MAX_MS (leak / dry pump).
+enum WcStep : uint8_t { WC_IDLE, WC_DRAIN, WC_REFILL };
+static Pump &drainPump = pumps[0], &refillPump = pumps[1];
+static struct {
+  WcStep   step = WC_IDLE;
+  int      startPct = 0, lowestPct = 0;
+  uint32_t stepSince = 0, metSince = 0, levelSeen = 0;
+} wc;
+
+static void reportWaterChange(bool finished) {
+  JsonDocument doc;
+  doc["running"] = wc.step != WC_IDLE;
+  if (wc.step == WC_IDLE) doc["step"] = nullptr;   // PATCH null = remove
+  else                    doc["step"] = wc.step == WC_DRAIN ? "drain" : "refill";
+  if (finished) {
+    doc["last_at"][".sv"] = "timestamp";
+    doc["last_pct"] = wc.startPct - wc.lowestPct;   // % of the tank replaced
+  }
+  cloudWrite("PATCH", "water_change", doc, true);
+}
+
+static void notStarted(const String &why) {
+  logLine("WATER", "change not started - %s", why.c_str());
+  raiseAlert("water_change", "warn", "Water change not started: " + why);
+}
+
+static void startWaterChange(const char *by) {
+  if (wc.step != WC_IDLE) { logLine("WATER", "change already running (by %s ignored)", by); return; }
+  if (estopOn) { notStarted("emergency stop is on"); return; }
+  int pct = waterLevelPct();
+  if (pct < 0) { notStarted("water level unknown (calibrate it in the Tanks card)"); return; }
+  if (pct <= WC_DRAIN_TO_PCT) { notStarted("water is at " + String(pct) + "%, it must be above " + WC_DRAIN_TO_PCT + "%"); return; }
+
+  wc.step = WC_DRAIN;
+  wc.startPct = wc.lowestPct = pct;
+  wc.stepSince = wc.levelSeen = millis();
+  wc.metSince = 0;
+  setPump(refillPump, false);
+  setPump(drainPump, true, "Water change: draining");
+  logLine("WATER", "change started by %s at %d%% - drain to %d%%, refill to %d%%", by, pct, WC_DRAIN_TO_PCT, pct);
+  raiseAlert("water_change", "info", String("Water change started (by ") + by + ")",
+             {{"Water level", levelBar(pct)}, {"Plan", "Drain to " + String(WC_DRAIN_TO_PCT) + "%, refill to " + pct + "%"}});
+  reportWaterChange(false);
+}
+
+static void stopWaterChange(const char *problem) {   // nullptr = finished normally
+  for (Pump *p : {&drainPump, &refillPump})
+    if (p->on) forceOff(*p, problem ? "Water change stopped" : "Water change done");
+  wc.step = WC_IDLE;
+  int replaced = wc.startPct - wc.lowestPct;
+  if (problem) {
+    logLine("WATER", "change stopped - %s", problem);
+    raiseAlert("water_change", "warn", String("Water change stopped: ") + problem,
+               {{"Replaced", String(replaced) + "%"}});
+  } else {
+    logLine("WATER", "change done - %d%% replaced", replaced);
+    raiseAlert("water_change", "info", "Water change done: " + String(replaced) + "% replaced",
+               {{"Water level", levelBar(waterLevelPct())}});
+  }
+  reportWaterChange(!problem);
+}
+
+// controlTask, every loop while running
+static void runWaterChange() {
+  if (wc.step == WC_IDLE) return;
+  uint32_t now = millis();
+  int pct = waterLevelPct();
+  if (pct >= 0) {
+    wc.levelSeen = now;
+    wc.lowestPct = std::min(wc.lowestPct, pct);
+  } else if (now - wc.levelSeen > WC_NO_LEVEL_MS) {
+    stopWaterChange("lost the water level reading");
+    return;
+  }
+  if (now - wc.stepSince > WC_STEP_MAX_MS) {
+    stopWaterChange(wc.step == WC_DRAIN ? "draining took too long (check the drain pump)"
+                                        : "refilling took too long (check the refill pump / water supply)");
+    return;
+  }
+
+  bool met = pct >= 0 && (wc.step == WC_DRAIN ? pct <= WC_DRAIN_TO_PCT : pct >= wc.startPct - WC_REFILL_TOL);
+  if (!met) { wc.metSince = 0; return; }
+  if (wc.metSince == 0) { wc.metSince = now; return; }
+  if (now - wc.metSince < WC_CONFIRM_MS) return;
+
+  if (wc.step == WC_DRAIN) {
+    setPump(drainPump, false, "Water change: drained");
+    setPump(refillPump, true, "Water change: refilling");
+    wc.step = WC_REFILL;
+    wc.stepSince = now;
+    wc.metSince = 0;
+    logLine("WATER", "drained to %d%% - refilling to %d%%", pct, wc.startPct);
+    reportWaterChange(false);
+  } else {
+    stopWaterChange(nullptr);
+  }
+}
+
 static void applyControl(const ActuatorCmd &c) {
   lastControlOk = millis();
 
@@ -64,6 +166,7 @@ static void applyControl(const ActuatorCmd &c) {
     estopOn = c.estop;
     if (estopOn) {
       logLine("E-STOP", "ON (by %s) - all pumps off", c.by);
+      if (wc.step != WC_IDLE) stopWaterChange("emergency stop");
       for (Pump &p : pumps) forceOff(p, "Stopped by emergency stop");
     } else {
       logLine("E-STOP", "released - pumps stay off until switched on again");
@@ -71,6 +174,7 @@ static void applyControl(const ActuatorCmd &c) {
     }
   }
   if (estopOn) return;   // every switch is ignored during an e-stop
+  if (wc.step != WC_IDLE) return;   // the water change drives the pumps
 
   for (int i = 0; i < NUM_PUMPS; i++) {
     Pump &p = pumps[i];
@@ -84,6 +188,7 @@ static void applyControl(const ActuatorCmd &c) {
 }
 
 static void checkPumpSafety() {
+  if (wc.step != WC_IDLE && millis() - lastControlOk > FAILSAFE_MS) stopWaterChange("lost contact with Firebase");
   for (Pump &p : pumps) {
     if (!p.on) continue;
     if (millis() - p.onSince > PUMP_MAX_RUN_MS) {
@@ -172,9 +277,11 @@ void controlTask(void *) {
   for (;;) {
     ActuatorCmd c;
     if (xQueueReceive(actuatorQueue, &c, pdMS_TO_TICKS(SAFETY_CHECK_MS)) == pdTRUE) {
-      if (c.kind == ActuatorCmd::CONTROL) applyControl(c);
-      else                                feed(c.portions, c.by);
+      if (c.kind == ActuatorCmd::CONTROL)      applyControl(c);
+      else if (c.kind == ActuatorCmd::FEED)    feed(c.portions, c.by);
+      else                                     startWaterChange(c.by);
     }
+    runWaterChange();
     checkPumpSafety();
     if (resyncDevices.exchange(false)) {   // E4: the dashboard may show a state from before the outage
       for (const Pump &p : pumps) reportPump(p);

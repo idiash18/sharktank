@@ -74,11 +74,11 @@ def generate():
     temp = 27.5 + 0.8 * np.sin((hour - 9) / 24 * 2 * math.pi) + rng.normal(0, 0.06, n)
     ph = 7.25 + 0.12 * np.sin((hour - 8) / 24 * 2 * math.pi) + rng.normal(0, 0.03, n)
     tds = 150 + 25 * day + rng.normal(0, 3, n)    # rises as water evaporates
-    turb = 550 + 20 * np.sin(day * 2 * math.pi * 3) + rng.normal(0, 12, n)   # clear water ~500-600
+    turb = 1300 + 150 * np.sin(day * 2 * math.pi * 3) + rng.normal(0, 40, n)   # uncalibrated: clear water ~1,100-1,500
     for fh in (8, 18):                            # feeding twice a day: a short cloudy bump
         for d in range(DAYS):
             k = (t - (d * 86400 + fh * 3600)) / 60
-            turb += np.where(k >= 0, 90 * np.exp(-np.maximum(k, 0) / 20), 0)
+            turb += np.where(k >= 0, 250 * np.exp(-np.maximum(k, 0) / 20), 0)
 
     # Incidents (start hour from START, length in hours) - these produce the abnormal labels
     def ramp(start_h, hours, ramp_h=0.5):
@@ -88,11 +88,11 @@ def generate():
         return np.minimum(up, down)
 
     temp += -5.5 * ramp(6, 4, 1.0)                # heater failure, night of day 1
-    turb += 700 * ramp(20, 3)                     # dirty water after overfeeding
+    turb += 1200 * ramp(20, 3)                    # dirty water after overfeeding (> 2000)
     ph += -1.1 * ramp(31, 3)                      # pH crash
     temp += 6.0 * ramp(38, 3, 1.0)                # overheating afternoon of day 2
     tds += 220 * ramp(50, 4)                      # TDS spike (wrong dosing)
-    turb += 500 * ramp(57, 2)
+    turb += 900 * ramp(57, 2)
     ph += 1.2 * ramp(57, 2)                       # pH too high
     water_change = t >= 62 * 3600                 # water change: TDS back down
     tds = np.where(water_change, tds - 70, tds)
