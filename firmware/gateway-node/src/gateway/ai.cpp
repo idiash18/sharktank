@@ -5,6 +5,8 @@
 //   reading -> missing sensor = training median -> [x, |x - median|] -> scale -> sigmoid
 //   last AI_WINDOW results -> share that look abnormal -> anomaly on/off
 //   -> ai/status for the dashboard + an alert when it turns on / off
+//   -> AI mode (settings/ai/auto): an anomaly starts a water change by itself,
+//      at most once per AI_AUTO_COOLDOWN_MS; otherwise the dashboard asks for the pumps by hand
 #include <math.h>
 #include "gateway.h"
 #include "model.h"
@@ -47,7 +49,8 @@ void aiBegin() {
 static uint8_t  recent[AI_WINDOW];   // 1 = that reading looked abnormal
 static int      filled = 0, head = 0, abnormalCount = 0;
 static Watch    aiWatch;
-static uint32_t lastStatus = 0;
+static uint32_t lastStatus = 0, lastAutoRequest = 0;
+std::atomic<bool> aiAuto{false};
 
 void aiCheck(float ph, float temp, float turb, float tds) {
   float x[MODEL_FEATURES] = {ph, temp, turb, tds}, contrib[MODEL_FEATURES];
@@ -79,21 +82,57 @@ void aiCheck(float ph, float temp, float turb, float tds) {
                          {"Model", "logistic regression on the gateway (ESP32)"}});
   if (e < 0) raiseAlert("ai", "info", "AI: readings look normal again");
 
-  if (e == 0 && millis() - lastStatus < AI_STATUS_MS) return;
-  lastStatus = millis();
-  String summary = aiWatch.active
-      ? "On-device AI: " + String(pct) + "% of the last " + filled + " readings look unusual" + why + "."
-      : "On-device AI found no unusual pattern in the last " + String(filled) + " readings.";
-  logLine("AI", "p(abnormal) %.3f, unusual %d/%d -> %s", p, abnormalCount, filled, aiWatch.active ? "ANOMALY" : "normal");
+  // AI mode: the anomaly starts a water change. controlTask checks the level / e-stop and
+  // may refuse; the cooldown counts from a real start, a refusal is retried every 5 min.
+  bool ready = filled >= AI_MIN_READINGS;
+  bool autoOn = aiAuto;
+  uint32_t now = millis();
+  WaterChangeState wcs = waterChangeState();
+  bool cooling = wcs.startedMs && now - wcs.startedMs < AI_AUTO_COOLDOWN_MS;
+  bool asked = lastAutoRequest && now - lastAutoRequest < AI_AUTO_RETRY_MS;
+  if (aiWatch.active && autoOn && !wcs.running && !cooling && !asked) {
+    lastAutoRequest = now;
+    logLine("AI", "anomaly + AI mode -> water change");
+    requestWaterChange("AI");
+    e = 1;   // upload ai/status now
+  }
+
+  if (e == 0 && now - lastStatus < AI_STATUS_MS) return;
+  lastStatus = now;
+
+  // What AI mode is doing about it, for the dashboard
+  String note;
+  if (aiWatch.active) {
+    if (!autoOn)
+      note = "Switch the drain and refill pumps on by hand to change the water.";
+    else if (wcs.running)
+      note = String("AI is changing the water (") + (wcs.refilling ? "refilling" : "draining") + ").";
+    else if (wcs.refusedMs && lastAutoRequest && (int32_t)(wcs.refusedMs - lastAutoRequest) >= 0)
+      note = String("AI could not start a water change: ") + wcs.refusal + ". It tries again every " +
+             (AI_AUTO_RETRY_MS / 60000) + " min.";
+    else if (cooling)
+      note = "AI changed the water " + String((now - wcs.startedMs) / 60000) + " min ago; the next change is allowed after " +
+             (AI_AUTO_COOLDOWN_MS / 60000) + " min.";
+    else
+      note = "AI is starting a water change.";
+  }
+  String summary = !ready         ? "On-device AI is collecting readings (" + String(filled) + "/" + AI_MIN_READINGS + ")."
+                 : aiWatch.active ? "On-device AI: " + String(pct) + "% of the last " + filled + " readings look unusual" + why + ". " + note
+                                  : "On-device AI found no unusual pattern in the last " + String(filled) + " readings.";
+  logLine("AI", "p(abnormal) %.3f, unusual %d/%d -> %s", p, abnormalCount, filled,
+          !ready ? "warming up" : aiWatch.active ? "ANOMALY" : "normal");
 
   JsonDocument doc;
+  doc["ready"] = ready;
   doc["anomaly"] = aiWatch.active;
   doc["summary"] = summary;
+  if (note.length()) doc["auto_note"] = note;
   doc["abnormal_share"] = roundf(share * 1000) / 1000;
   doc["prob"] = roundf(p * 1000) / 1000;
   doc["window"] = filled;
   doc["model"] = "logreg";
   doc["on_device"] = "gateway";
+  doc["auto"] = autoOn;
   doc["updated"][".sv"] = "timestamp";
   String body;
   serializeJson(doc, body);

@@ -61,6 +61,7 @@ void   enqueueJob(CloudJob *j, bool urgent = false);
 void   queueRequest(const char *method, const String &path, const String &body, bool urgent = false);
 void   cloudWrite(const char *method, const String &path, JsonDocument &doc, bool urgent = false);  // adds server ts
 void   cloudTask(void *);
+void   requestWaterChange(const char *by);   // queue a water change for controlTask
 
 // ---------- buffer.cpp: store-and-forward (E4) ----------
 extern uint32_t bootId;
@@ -112,6 +113,16 @@ extern std::atomic<bool> resyncDevices;   // cloud is back: report the real pump
 void        actuatorsSetup();        // first thing at boot: relays off, feeder still
 void        actuatorsAfterBoot();    // reset the dashboard switches to off
 const char *pumpId(int i);
+
+// Water change as seen from other tasks (the AI)
+struct WaterChangeState {
+  bool     running;
+  bool     refilling;      // running: false = draining
+  uint32_t startedMs;      // millis() of the last real start, 0 = never
+  uint32_t refusedMs;      // millis() of the last "not started", 0 = never
+  char     refusal[96];    // why it did not start
+};
+WaterChangeState waterChangeState();
 void        controlTask(void *);
 
 // ---------- node_rx.cpp: readings from sensor nodes ----------
@@ -125,3 +136,4 @@ void applyCalibration(NodeReading &r);   // rxTask: calibrate one reading (fault
 // ---------- ai.cpp: on-device AI (E7) ----------
 void aiBegin();                                           // boot self-test against scikit-learn
 void aiCheck(float ph, float temp, float turb, float tds); // rxTask: one reading, NAN = sensor missing
+extern std::atomic<bool> aiAuto;   // settings/ai/auto: AI starts water changes by itself

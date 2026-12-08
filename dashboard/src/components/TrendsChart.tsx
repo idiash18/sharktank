@@ -13,53 +13,41 @@ import {
   YAxis,
 } from "recharts";
 import { METRICS, METRIC_KEYS, type MetricKey } from "@/lib/config";
-import { forecastPoints, type Forecast, type HistoryPoint } from "@/lib/data";
+import { type HistoryPoint } from "@/lib/data";
 import { fmtDayDate, fmtNumber, fmtTime } from "@/lib/format";
 import { Card } from "./ui";
 
 const DAY = 86_400_000;
 
-export default function TrendsChart({ history, source, forecasts, now }: {
+export default function TrendsChart({ history, source, now }: {
   history: HistoryPoint[];
   source: "hourly" | "raw" | "none";
-  forecasts: Partial<Record<MetricKey, Forecast>>;
   now: number;
 }) {
   const [metric, setMetric] = useState<MetricKey>("tds");
   const m = METRICS[metric];
 
-  const measured = history
+  const data = history
     .filter((p) => typeof p[metric] === "number")
     .map((p) => ({ ts: p.ts, v: p[metric] as number }));
-  const fc = forecastPoints(forecasts[metric]);
-
-  // Start the dashed forecast line at the last measured point so the two join.
-  const last = measured[measured.length - 1];
-  const data: { ts: number; v?: number; f?: number }[] = [
-    ...measured.map((p) => ({ ts: p.ts, v: p.v, f: p === last && fc.length ? p.v : undefined })),
-    ...fc.filter((p) => !last || p.ts > last.ts).map((p) => ({ ts: p.ts, f: p.v })),
-  ];
 
   const start = data.length ? Math.min(data[0].ts, now - (source === "hourly" ? 7 * DAY : 0)) : now - 7 * DAY;
   const end = Math.max(now, data.length ? data[data.length - 1].ts : now);
   const spanDays = (end - start) / DAY;
 
-  const values = data.flatMap((d) => [d.v, d.f]).filter((v): v is number => typeof v === "number");
+  const values = data.map((d) => d.v);
   const yMin = Math.min(m.safeLo, ...values);
   const yMax = Math.max(m.safeHi, ...values);
   const pad = (yMax - yMin) * 0.1 || 1;
 
-  const fcDef = forecasts[metric];
-  const reachAt = fcDef?.reach_at;
-
   return (
     <Card
-      title="Trends and forecast"
+      title="Trends"
       subtitle={
         source === "hourly"
-          ? "Last 7 days (hourly averages), plus the AI forecast"
+          ? "Last 7 days (hourly averages)"
           : source === "raw"
-            ? "Most recent readings, plus the AI forecast"
+            ? "Most recent readings"
             : "No history yet"
       }
       action={
@@ -112,11 +100,10 @@ export default function TrendsChart({ history, source, forecasts, now }: {
               <ReferenceLine x={now} stroke="#64748b" strokeDasharray="3 3" label={{ value: "Now", position: "top", fontSize: 11, fill: "#64748b" }} />
               <Tooltip
                 labelFormatter={(t) => `${fmtDayDate(Number(t))} ${fmtTime(Number(t))}`}
-                formatter={(v, name) => [`${fmtNumber(Number(v), m.decimals)} ${m.unit}`, name === "f" ? "AI forecast" : "Measured"]}
+                formatter={(v) => [`${fmtNumber(Number(v), m.decimals)} ${m.unit}`, "Measured"]}
                 contentStyle={{ borderRadius: 10, border: "1px solid #e2e8f0", fontSize: 12 }}
               />
               <Line dataKey="v" stroke="#0369a1" strokeWidth={2} dot={false} isAnimationActive={false} connectNulls={false} />
-              <Line dataKey="f" stroke="#7c3aed" strokeWidth={2} strokeDasharray="6 5" dot={false} isAnimationActive={false} />
             </LineChart>
           </ResponsiveContainer>
         )}
@@ -124,13 +111,7 @@ export default function TrendsChart({ history, source, forecasts, now }: {
 
       <div className="mt-3 flex flex-wrap items-center gap-x-5 gap-y-1 text-xs text-slate-500">
         <Legend color="bg-sky-700" label="Measured" />
-        {fc.length > 0 && <Legend color="bg-violet-600" label="AI forecast" dashed />}
         <Legend color="bg-emerald-300" label={`Safe, ${m.safeLo}–${m.safeHi}${m.unit ? " " + m.unit : ""}`} />
-        {reachAt && (
-          <span className="text-slate-600">
-            Forecast: reaches {fcDef?.limit ?? m.safeHi} {m.unit} on <b>{fmtDayDate(reachAt)}</b>.
-          </span>
-        )}
       </div>
     </Card>
   );

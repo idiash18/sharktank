@@ -59,18 +59,37 @@ static void forceOff(Pump &p, const char *note) {
 }
 
 // ---------- Water change ----------
-// Drain until the aquarium is at WC_DRAIN_TO_PCT, then refill to the level it started at.
+// Drain WC_DRAIN_PCT points (not below WC_MIN_PCT), then refill to the level it started at.
 // Dashboard pump switches are ignored meanwhile. Stops on e-stop, Firebase failsafe, a lost
 // level reading or a step taking longer than WC_STEP_MAX_MS (leak / dry pump).
 enum WcStep : uint8_t { WC_IDLE, WC_DRAIN, WC_REFILL };
 static Pump &drainPump = pumps[0], &refillPump = pumps[1];
 static struct {
   WcStep   step = WC_IDLE;
-  int      startPct = 0, lowestPct = 0;
+  int      startPct = 0, lowestPct = 0, drainToPct = 0;
   uint32_t stepSince = 0, metSince = 0, levelSeen = 0;
 } wc;
 
+// Copy for the AI (rxTask), under wcMux
+static portMUX_TYPE wcMux = portMUX_INITIALIZER_UNLOCKED;
+static WaterChangeState wcShared = {};
+
+WaterChangeState waterChangeState() {
+  taskENTER_CRITICAL(&wcMux);
+  WaterChangeState s = wcShared;
+  taskEXIT_CRITICAL(&wcMux);
+  return s;
+}
+
+static void shareState() {
+  taskENTER_CRITICAL(&wcMux);
+  wcShared.running = wc.step != WC_IDLE;
+  wcShared.refilling = wc.step == WC_REFILL;
+  taskEXIT_CRITICAL(&wcMux);
+}
+
 static void reportWaterChange(bool finished) {
+  shareState();
   JsonDocument doc;
   doc["running"] = wc.step != WC_IDLE;
   if (wc.step == WC_IDLE) doc["step"] = nullptr;   // PATCH null = remove
@@ -84,6 +103,10 @@ static void reportWaterChange(bool finished) {
 
 static void notStarted(const String &why) {
   logLine("WATER", "change not started - %s", why.c_str());
+  taskENTER_CRITICAL(&wcMux);
+  wcShared.refusedMs = millis() | 1;
+  strlcpy(wcShared.refusal, why.c_str(), sizeof(wcShared.refusal));
+  taskEXIT_CRITICAL(&wcMux);
   raiseAlert("water_change", "warn", "Water change not started: " + why);
 }
 
@@ -92,17 +115,22 @@ static void startWaterChange(const char *by) {
   if (estopOn) { notStarted("emergency stop is on"); return; }
   int pct = waterLevelPct();
   if (pct < 0) { notStarted("water level unknown (calibrate it in the Tanks card)"); return; }
-  if (pct <= WC_DRAIN_TO_PCT) { notStarted("water is at " + String(pct) + "%, it must be above " + WC_DRAIN_TO_PCT + "%"); return; }
+  int drainTo = std::max(pct - WC_DRAIN_PCT, WC_MIN_PCT);
+  if (pct - drainTo < 5) { notStarted("water is only at " + String(pct) + "%, too low to drain"); return; }
 
   wc.step = WC_DRAIN;
   wc.startPct = wc.lowestPct = pct;
+  wc.drainToPct = drainTo;
   wc.stepSince = wc.levelSeen = millis();
   wc.metSince = 0;
   setPump(refillPump, false);
   setPump(drainPump, true, "Water change: draining");
-  logLine("WATER", "change started by %s at %d%% - drain to %d%%, refill to %d%%", by, pct, WC_DRAIN_TO_PCT, pct);
+  logLine("WATER", "change started by %s at %d%% - drain to %d%%, refill to %d%%", by, pct, drainTo, pct);
+  taskENTER_CRITICAL(&wcMux);
+  wcShared.startedMs = millis() | 1;
+  taskEXIT_CRITICAL(&wcMux);
   raiseAlert("water_change", "info", String("Water change started (by ") + by + ")",
-             {{"Water level", levelBar(pct)}, {"Plan", "Drain to " + String(WC_DRAIN_TO_PCT) + "%, refill to " + pct + "%"}});
+             {{"Water level", levelBar(pct)}, {"Plan", "Drain to " + String(drainTo) + "%, refill to " + pct + "%"}});
   reportWaterChange(false);
 }
 
@@ -110,6 +138,7 @@ static void stopWaterChange(const char *problem) {   // nullptr = finished norma
   for (Pump *p : {&drainPump, &refillPump})
     if (p->on) forceOff(*p, problem ? "Water change stopped" : "Water change done");
   wc.step = WC_IDLE;
+  shareState();
   int replaced = wc.startPct - wc.lowestPct;
   if (problem) {
     logLine("WATER", "change stopped - %s", problem);
@@ -141,7 +170,7 @@ static void runWaterChange() {
     return;
   }
 
-  bool met = pct >= 0 && (wc.step == WC_DRAIN ? pct <= WC_DRAIN_TO_PCT : pct >= wc.startPct - WC_REFILL_TOL);
+  bool met = pct >= 0 && (wc.step == WC_DRAIN ? pct <= wc.drainToPct : pct >= wc.startPct - WC_REFILL_TOL);
   if (!met) { wc.metSince = 0; return; }
   if (wc.metSince == 0) { wc.metSince = now; return; }
   if (now - wc.metSince < WC_CONFIRM_MS) return;

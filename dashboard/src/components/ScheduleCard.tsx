@@ -1,7 +1,7 @@
 "use client";
 
 import { useState } from "react";
-import { setFeedTimes, type FeedLogEntry, type Forecast, type Schedule, type WaterChange } from "@/lib/data";
+import { setFeedTimes, type FeedLogEntry, type Schedule, type WaterChange } from "@/lib/data";
 import { fmtDayDate, fmtDuration, fmtTime } from "@/lib/format";
 import { Button, Card } from "./ui";
 
@@ -13,11 +13,10 @@ function todayAt(hhmm: string, now: number): number {
   return d.getTime();
 }
 
-export default function ScheduleCard({ schedule, feedLog, waterChange, tdsForecast, now }: {
+export default function ScheduleCard({ schedule, feedLog, waterChange, now }: {
   schedule: Schedule | null;
   feedLog: Record<string, FeedLogEntry> | null;
   waterChange: WaterChange | null;
-  tdsForecast: Forecast | null;
   now: number;
 }) {
   const times = [...(schedule?.feed_times ?? [])].sort();
@@ -140,10 +139,8 @@ export default function ScheduleCard({ schedule, feedLog, waterChange, tdsForeca
             ? `${fmtDayDate(waterChange.last_at)}${waterChange.last_pct ? ` · ${waterChange.last_pct}% replaced` : ""}`
             : "–"}
         </dd>
-        <dt className="text-slate-500">Next (AI)</dt>
-        <dd className="text-slate-900">{tdsForecast?.reach_at ? fmtDayDate(tdsForecast.reach_at) : "–"}</dd>
         <dt className="text-slate-500">How it runs</dt>
-        <dd className="text-slate-900">Drain, then refill, automatically</dd>
+        <dd className="text-slate-900">Drain 20%, then refill to where it started</dd>
         {waterChange?.running && (
           <>
             <dt className="text-slate-500">Now</dt>

@@ -171,7 +171,7 @@ static void pollControl() {
   if (xQueueSend(actuatorQueue, &c, 0) != pdTRUE) logLine("RTOS", "actuatorQueue full - control snapshot dropped");
 }
 
-static void requestWaterChange(const char *by) {
+void requestWaterChange(const char *by) {
   ActuatorCmd c = {};
   c.kind = ActuatorCmd::WATER_CHANGE;
   strlcpy(c.by, by, sizeof(c.by));
@@ -267,6 +267,14 @@ static void pollLevels() {
             aq.emptyMm, aq.fullMm, food.emptyMm, food.fullMm);
 }
 
+// settings/ai = {auto: bool} from the dashboard's AI switch. A failed read keeps the last value.
+static void pollAiSettings() {
+  String body;
+  if (firebaseSend("GET", "settings/ai/auto", "", &body) != 200) return;
+  bool on = body == "true";
+  if (aiAuto.exchange(on) != on) logLine("AI", "auto water change %s", on ? "ON" : "OFF");
+}
+
 // ---------- cloudTask (priority 1) ----------
 // Urgent jobs first, then normal jobs, then stored readings (E4) when nothing else waits;
 // the polls run on their own timers in between.
@@ -305,6 +313,6 @@ void cloudTask(void *) {
     if (now - lastCommands >= COMMAND_POLL_MS)       { lastCommands = now; pollCommands(); }
     if (now - lastSchedule >= FEED_SCHEDULE_POLL_MS) { lastSchedule = now; checkFeedSchedule(); }
     if (!levelsRead || now - lastLevels >= LEVELS_POLL_MS) { levelsRead = true; lastLevels = now; pollLevels(); }
-    if (!calibRead || now - lastCalib >= CALIB_POLL_MS)   { calibRead = true;  lastCalib = now;  pollCalibration(); }
+    if (!calibRead || now - lastCalib >= CALIB_POLL_MS)   { calibRead = true;  lastCalib = now;  pollCalibration(); pollAiSettings(); }
   }
 }

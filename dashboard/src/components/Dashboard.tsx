@@ -22,12 +22,12 @@ import {
   useLastChildren,
   useServerNow,
   useValue,
+  type AiSettings,
   type AiStatus,
   type Alert,
   type ControlState,
   type DeviceState,
   type FeedLogEntry,
-  type Forecast,
   type GatewayLatest,
   type NodeLatest,
   type QueuedCommand,
@@ -130,8 +130,8 @@ function LiveDashboard({ email }: { email: string }) {
   const node = useValue<NodeLatest>(`latest/${NODE_ID}`);
   const gateway = useValue<GatewayLatest>(`latest/${GATEWAY_ID}`).data;
   const history = useHistory(NODE_ID);
-  const forecasts = useValue<Partial<Record<MetricKey, Forecast>>>("forecast").data ?? {};
   const ai = useValue<AiStatus>("ai/status").data;
+  const aiSettings = useValue<AiSettings>("settings/ai").data;
   const devices = useValue<Record<string, DeviceState>>("devices").data;
   const control = useValue<ControlState>("control").data;
   const schedule = useValue<Schedule>("settings/schedule").data;
@@ -191,7 +191,7 @@ function LiveDashboard({ email }: { email: string }) {
         evals={evals}
         extraItems={extra}
         ai={ai}
-        tdsForecast={forecasts.tds ?? null}
+        aiAuto={!!aiSettings?.auto}
         waterChange={waterChange}
         estopOn={estopOn}
         nodeStaleMs={nodeStale ? nodeAgeMs : null}
@@ -205,13 +205,13 @@ function LiveDashboard({ email }: { email: string }) {
       <WaterQuality node={n} gateway={gateway} evals={evals} live={!!n && !nodeStale} />
 
       <div className="grid gap-5 lg:grid-cols-[2fr_1fr]">
-        <TrendsChart history={history.points} source={history.source} forecasts={forecasts} now={now} />
+        <TrendsChart history={history.points} source={history.source} now={now} />
         <TanksCard gateway={gateway} />
       </div>
 
       <div className="grid gap-5 md:grid-cols-2 xl:grid-cols-3">
         <DevicesCard devices={devices} control={control} estopOn={estopOn} now={now} />
-        <ScheduleCard schedule={schedule} feedLog={feedLog} waterChange={waterChange} tdsForecast={forecasts.tds ?? null} now={now} />
+        <ScheduleCard schedule={schedule} feedLog={feedLog} waterChange={waterChange} now={now} />
         <AlertsCard alerts={alerts} now={now} />
       </div>
 

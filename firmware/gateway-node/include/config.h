@@ -31,8 +31,10 @@ constexpr uint32_t FEED_SCHEDULE_POLL_MS = 20000;   // check settings/schedule/f
 constexpr uint64_t COMMAND_TTL_MS        = 60000;   // older commands are dropped (= dashboard config.ts)
 constexpr uint32_t SAFETY_CHECK_MS       = 200;     // controlTask checks the pump timers this often
 constexpr uint32_t PUMP_MAX_RUN_MS       = 5UL * 60 * 1000;  // a pump never runs longer in one go
-// Water change ("Change water now"): drain to WC_DRAIN_TO_PCT, refill to the level it started at
-constexpr int      WC_DRAIN_TO_PCT = 80;                // drain until the aquarium is at this %
+// Water change ("Change water now" / AI mode): drain WC_DRAIN_PCT points (never below
+// WC_MIN_PCT), then refill to the level it started at. Full tank: 100 -> 80 -> 100.
+constexpr int      WC_DRAIN_PCT    = 20;                // drain this many % points
+constexpr int      WC_MIN_PCT      = 5;                 // never drain below this %
 constexpr int      WC_REFILL_TOL   = 2;                 // refill target = start % - this (sensor noise)
 constexpr uint32_t WC_STEP_MAX_MS  = 3UL * 60 * 1000;   // drain or refill taking longer = stop (leak / dry pump)
 constexpr uint32_t WC_CONFIRM_MS   = 2000;              // level must stay at the target this long
@@ -83,6 +85,8 @@ constexpr int      AI_WINDOW       = 30;     // judge the last 30 readings (~1 m
 constexpr int      AI_MIN_READINGS = 10;     // no verdict before this many
 constexpr float    AI_ALARM_SHARE  = 0.5f;   // anomaly when half of the window looks abnormal
 constexpr uint32_t AI_STATUS_MS    = 10000;  // upload ai/status this often (and on every change)
+constexpr uint32_t AI_AUTO_COOLDOWN_MS = 30UL * 60 * 1000;   // AI mode: at most one water change per 30 min
+constexpr uint32_t AI_AUTO_RETRY_MS    = 5UL * 60 * 1000;    // AI mode: retry this often if it could not start
 
 constexpr uint8_t QUALITY_CONFIRM = 5;   // readings in a row (2 s apart, ~10 s) before alerting / clearing
 

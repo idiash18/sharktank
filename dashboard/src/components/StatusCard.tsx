@@ -2,9 +2,12 @@
 
 import { useState } from "react";
 import { COMMAND_TTL_MS, METRICS, type MetricKey } from "@/lib/config";
-import { sendCommand, type AiStatus, type Forecast, type WaterChange } from "@/lib/data";
-import { daysFromNow, fmtAgo, fmtDayDate, LEVEL_STYLE, type Level, type MetricEval } from "@/lib/format";
-import { Button, Modal } from "./ui";
+import { sendCommand, setAiAuto, type AiStatus, type WaterChange } from "@/lib/data";
+import { fmtAgo, LEVEL_STYLE, type Level, type MetricEval } from "@/lib/format";
+import { Button, Modal, Switch } from "./ui";
+
+// The gateway writes ai/status every 10 s; older than this = AI not running.
+const AI_STALE_MS = 60_000;
 
 export interface WatchItem {
   level: Level;
@@ -12,13 +15,14 @@ export interface WatchItem {
 }
 
 export default function StatusCard({
-  evals, extraItems, ai, tdsForecast, waterChange, estopOn,
+  evals, extraItems, ai, aiAuto, waterChange, estopOn,
   nodeStaleMs, feedQueued, waterChangeQueued, gatewayOnline, defaultPortions, now,
 }: {
   evals: Record<MetricKey, MetricEval>;
   extraItems: WatchItem[];
   ai: AiStatus | null;
-  tdsForecast: Forecast | null;
+  /** settings/ai/auto: AI mode starts water changes by itself. */
+  aiAuto: boolean;
   waterChange: WaterChange | null;
   estopOn: boolean;
   /** How old the last sensor-node reading is, when the node has gone offline. */
@@ -36,6 +40,8 @@ export default function StatusCard({
   const [busy, setBusy] = useState(false);
   const [sent, setSent] = useState("");
   const [error, setError] = useState("");
+  const [aiBusy, setAiBusy] = useState(false);
+  const [aiError, setAiError] = useState("");
 
   const items: WatchItem[] = [];
   for (const key of Object.keys(evals) as MetricKey[]) {
@@ -61,8 +67,23 @@ export default function StatusCard({
     unknown: nodeStaleMs !== null ? "Sensor node is offline" : "No readings from the sensor node",
   }[level];
 
-  const reachAt = tdsForecast?.reach_at;
-  const limit = tdsForecast?.limit ?? METRICS.tds.safeHi;
+  // On-device AI verdict (gateway, E7)
+  const aiLive = !!ai && typeof ai.updated === "number" && now - ai.updated < AI_STALE_MS;
+  const aiState: "normal" | "abnormal" | "checking" | "off" = !aiLive
+    ? "off"
+    : ai?.ready === false ? "checking" : ai?.anomaly ? "abnormal" : "normal";
+
+  async function toggleAi(on: boolean) {
+    setAiBusy(true);
+    setAiError("");
+    try {
+      await setAiAuto(on);
+    } catch (e) {
+      setAiError(e instanceof Error ? e.message : String(e));
+    } finally {
+      setAiBusy(false);
+    }
+  }
 
   const isQueued = (cmd: "feed" | "water_change") => (cmd === "feed" ? feedQueued : waterChangeQueued);
 
@@ -122,12 +143,7 @@ export default function StatusCard({
                 </span>
               ))}
             </>
-          )}{" "}
-          {ai?.summary
-            ? ai.summary
-            : ai && ai.anomaly === false
-              ? "AI found no unusual readings in the last 24 hours."
-              : null}
+          )}
         </p>
         <div className="mt-5 flex flex-wrap gap-2">
           <Button
@@ -157,28 +173,48 @@ export default function StatusCard({
         </div>
       </div>
 
-      <div className="min-w-[220px] rounded-xl bg-white/80 p-4 ring-1 ring-slate-200/70">
+      <div className="w-full rounded-xl bg-white/80 p-4 ring-1 ring-slate-200/70 md:w-[280px]">
         <div className="flex items-center justify-between gap-3">
-          <p className="text-xs font-semibold tracking-wider text-slate-500">NEXT WATER CHANGE</p>
+          <p className="text-xs font-semibold tracking-wider text-slate-500">AI WATER CHECK</p>
           <span className="rounded-full bg-violet-50 px-2 py-0.5 text-[11px] font-medium text-violet-700 ring-1 ring-violet-200">
-            AI forecast
+            On-device AI
           </span>
         </div>
-        {reachAt ? (
-          <>
-            <p className="mt-2 text-2xl font-bold text-slate-900">{fmtDayDate(reachAt)}</p>
-            <p className="mt-1 text-sm text-slate-600">
-              {daysFromNow(reachAt, now)}, when TDS reaches {limit} ppm
-            </p>
-          </>
-        ) : (
-          <>
-            <p className="mt-2 text-lg font-semibold text-slate-400">No forecast yet</p>
-            <p className="mt-1 text-sm text-slate-500">
-              {tdsForecast ? `TDS stays below ${limit} ppm for the forecast period` : "The AI forecast has not run yet"}
-            </p>
-          </>
+        <p
+          className={`mt-2 text-2xl font-bold ${
+            aiState === "abnormal" ? "text-rose-700" : aiState === "normal" ? "text-emerald-700" : "text-slate-400"
+          }`}
+        >
+          {aiState === "abnormal" ? "Abnormal" : aiState === "normal" ? "Normal" : aiState === "checking" ? "Checking…" : "Not running"}
+        </p>
+        <p className="mt-1 text-sm text-slate-600">
+          {aiState === "off"
+            ? "The gateway has not sent an AI result in the last minute."
+            : aiState === "checking"
+              ? `Collecting readings before the first verdict (${ai?.window ?? 0}/10).`
+              : aiState === "normal"
+                ? "The water readings look normal."
+                : waterChange?.running
+                  ? `Changing the water (${waterChange.step === "refill" ? "refilling" : "draining"}).`
+                  : ai?.auto === aiAuto && ai?.auto_note
+                    ? ai.auto_note
+                    : aiAuto
+                      ? "AI mode is on: the gateway will start a water change."
+                      : "Turn the drain and refill pumps on by hand (Devices card), or switch AI mode on."}
+        </p>
+        {aiState !== "off" && aiState !== "checking" && typeof ai?.abnormal_share === "number" && (
+          <p className="mt-1 text-xs text-slate-500">
+            {Math.round(ai.abnormal_share * 100)}% of the last {ai.window ?? 30} readings look unusual
+          </p>
         )}
+        <div className="mt-4 flex items-center justify-between gap-3 border-t border-slate-200/70 pt-3">
+          <div>
+            <p className="text-sm font-medium text-slate-900">AI mode</p>
+            <p className="text-xs text-slate-500">{aiAuto ? "Auto water change when abnormal" : "Off: pumps are manual"}</p>
+          </div>
+          <Switch checked={aiAuto} disabled={aiBusy} onChange={toggleAi} label="AI mode: automatic water change" />
+        </div>
+        {aiError && <p className="mt-2 text-xs text-rose-600">Could not switch: {aiError}</p>}
       </div>
 
       <Modal
@@ -215,7 +251,7 @@ export default function StatusCard({
             </div>
           </>
         ) : (
-          "The drain pump removes about 20% of the water, then the refill pump tops it up from the fresh-water tank. It stops by itself if the water level sensor sees a problem."
+          "The drain pump lowers the water by 20% (a full tank goes to 80%), then the refill pump fills it back to where it started. It stops by itself if the water level sensor sees a problem."
         )}
         {!gatewayOnline && (
           <p className="mt-3 text-amber-700">

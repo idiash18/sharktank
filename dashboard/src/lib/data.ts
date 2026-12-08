@@ -57,22 +57,26 @@ export interface GatewayLatest {
 
 export type HistoryPoint = { ts: number } & Partial<Record<MetricKey, number>>;
 
-export interface ForecastPoint {
-  ts: number;
-  v: number;
-}
-export interface Forecast {
-  updated?: number;
-  model?: string;
-  points?: ForecastPoint[] | Record<string, ForecastPoint>;
-  limit?: number; // e.g. 400 ppm for TDS
-  reach_at?: number; // when the value is predicted to reach the limit
-}
 
+/** ai/status, written by the gateway's on-device AI (E7) every 10 s. */
 export interface AiStatus {
   updated?: number;
   anomaly?: boolean;
   summary?: string;
+  abnormal_share?: number;
+  window?: number;
+  auto?: boolean;
+  /** false while the gateway has fewer than 10 readings (no verdict yet) */
+  ready?: boolean;
+  /** what AI mode is doing about an anomaly (started / could not start / cooldown / switch pumps by hand) */
+  auto_note?: string;
+}
+
+/** settings/ai: the dashboard's AI switch. */
+export interface AiSettings {
+  auto?: boolean;
+  by?: string;
+  ts?: number;
 }
 
 export interface DeviceState {
@@ -322,8 +326,11 @@ export async function setAlertPref(type: string, enabled: boolean) {
   await set(ref(db, `settings/alerts/${type}`), enabled);
 }
 
-export function forecastPoints(f: Forecast | null | undefined): ForecastPoint[] {
-  if (!f?.points) return [];
-  const list = Array.isArray(f.points) ? f.points : Object.values(f.points);
-  return list.filter((p) => p && typeof p.ts === "number" && typeof p.v === "number").sort((a, b) => a.ts - b.ts);
+/** AI mode: on = the gateway's on-device AI starts a water change when readings look abnormal. */
+export async function setAiAuto(on: boolean) {
+  await set(ref(db, "settings/ai"), {
+    auto: on,
+    by: auth.currentUser?.email ?? "dashboard",
+    ts: serverTimestamp(),
+  });
 }
