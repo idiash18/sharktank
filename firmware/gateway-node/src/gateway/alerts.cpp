@@ -64,7 +64,7 @@ static const Category CATEGORIES[] = {
   {"water_quality", "💧  Water quality"},  {"trend",        "📈  AI trend"},
   {"food_low",      "🍤  Food container"}, {"tanks",        "🌊  Water level"},
   {"offline",       "📡  Connection"},     {"water_change", "🔄  Water change"},
-  {"sensor_fault",  "🔌  Sensor fault"},
+  {"sensor_fault",  "🔌  Sensor fault"},  {"ai",           "🤖  On-device AI"},
 };
 
 static const char *alertCategory(const char *type) {

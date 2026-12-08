@@ -72,6 +72,12 @@ constexpr Range PH_RANGE   = {"pH",         6.5, 7.5, 0.15, "",     2};
 constexpr Range TDS_RANGE  = {"TDS",        0,   400, 20,   " ppm", 0};
 constexpr Range TURB_RANGE = {"Turbidity",  0,   10,  1,    " NTU", 1};
 constexpr Range TEMP_RANGE = {"Water temp", 24,  28,  0.3,  " C",   1};
+// ---------- E7: on-device AI (src/gateway/ai.cpp, model in include/model.h) ----------
+constexpr int      AI_WINDOW       = 30;     // judge the last 30 readings (~1 min at 2 s)
+constexpr int      AI_MIN_READINGS = 10;     // no verdict before this many
+constexpr float    AI_ALARM_SHARE  = 0.5f;   // anomaly when half of the window looks abnormal
+constexpr uint32_t AI_STATUS_MS    = 10000;  // upload ai/status this often (and on every change)
+
 constexpr uint8_t QUALITY_CONFIRM = 5;   // readings in a row (2 s apart, ~10 s) before alerting / clearing
 
 // ---------- E4: flash buffer for readings taken while the cloud is down ----------

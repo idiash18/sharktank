@@ -115,6 +115,9 @@ static void handleReading(NodeReading &r) {
   checkRange(PH_RANGE, phWatch, phOk, r.ph);
   checkRange(TURB_RANGE, turbWatch, turbOk, r.turbidityNtu);
   checkRange(TDS_RANGE, tdsWatch, tdsOk, r.tdsPpm);
+
+  // ---- E7: on-device AI ----
+  aiCheck(phOk ? r.ph : NAN, tempOk ? r.waterTempC : NAN, turbOk ? r.turbidityNtu : NAN, tdsOk ? r.tdsPpm : NAN);
 }
 
 // ---------- rxTask (priority 3) ----------

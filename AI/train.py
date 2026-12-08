@@ -32,6 +32,8 @@ def parse_args():
     p.add_argument("--C", type=float, default=1.0, help="used with --no-search")
     p.add_argument("--no-search", action="store_true", help="skip GridSearchCV")
     p.add_argument("--no-deviation", action="store_true", help="raw features only (no |x - median|)")
+    p.add_argument("--time-split", action="store_true",
+                   help="test on the latest rows (by ts) instead of a random split; fairer for 2 s readings")
     p.add_argument("--cv", type=int, default=5)
     p.add_argument("--seed", type=int, default=42)
     p.add_argument("--out", default=str(HERE / "models"))
@@ -50,8 +52,17 @@ def main():
     X, y = df[args.features], df[args.target].astype(int)
     print(f"[data] {len(df)} rows, class balance: {y.value_counts().to_dict()}")
 
-    X_train, X_test, y_train, y_test = train_test_split(
-        X, y, test_size=args.test_size, stratify=y, random_state=args.seed)
+    if args.time_split:
+        if "ts" not in df:
+            raise SystemExit("--time-split needs a 'ts' column")
+        order = df["ts"].argsort().to_numpy()
+        cut = int(len(df) * (1 - args.test_size))
+        train_idx, test_idx = order[:cut], order[cut:]
+        X_train, X_test, y_train, y_test = X.iloc[train_idx], X.iloc[test_idx], y.iloc[train_idx], y.iloc[test_idx]
+        print(f"[split] time: train {len(X_train)} oldest rows, test {len(X_test)} newest")
+    else:
+        X_train, X_test, y_train, y_test = train_test_split(
+            X, y, test_size=args.test_size, stratify=y, random_state=args.seed)
 
     if args.no_search:
         model = build_pipeline(C=args.C, random_state=args.seed, deviation=not args.no_deviation).fit(X_train, y_train)

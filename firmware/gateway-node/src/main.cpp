@@ -117,6 +117,7 @@ void setup() {
   if (!nodeRxBegin()) restart("ESP-NOW init failed");
 
   printBanner();
+  aiBegin();
   actuatorsAfterBoot();
   if (WiFi.status() == WL_CONNECTED)
     raiseAlert("offline", "info", "Gateway started",

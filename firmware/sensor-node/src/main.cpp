@@ -16,7 +16,8 @@ const int TURBIDITY_PIN = 35;
 const int TDS_PIN       = 32;
 
 const float VREF = 3.3;
-const int WINDOW_SIZE = 5;      // moving average for turbidity + TDS
+const int WINDOW_SIZE = 5;      // moving average for TDS
+const int TURB_WINDOW = 10;     // turbidity: 10 readings (~20 s), its NTU curve is very steep
 const float TDS_REF_TEMP_C = 25.0;   // no water temp sensor on this node: TDS uses a fixed 25 °C
 
 // pH and turbidity modules output up to 5 V, so each goes through a divider:
@@ -32,7 +33,7 @@ const float PH7 = 6.86, V7 = 2.256;
 const float PH9 = 9.18, V9 = 1.862;
 
 // ---------------- State ----------------
-float turbidity_values[WINDOW_SIZE];
+float turbidity_values[TURB_WINDOW];
 float tds_values[WINDOW_SIZE];
 
 uint32_t seq = 0;
@@ -115,19 +116,13 @@ void setupEspNow() {
   if (esp_now_add_peer(&peer) != ESP_OK) Serial.println("ESP-NOW add peer failed");
 }
 
-// ================= Divided analog inputs =================
-// Voltage at the module's output (before the divider), using the ESP32's
-// factory-calibrated ADC reading.
-float readModuleVolts(int pin) {
-  return analogReadMilliVolts(pin) / 1000.0 * DIVIDER_RATIO;
-}
-
-// ================= pH =================
+// ================= Analog inputs =================
 // 50 samples, sort, average the middle 20 (drops noise spikes). Returns ADC mV at the pin.
-float readPhPinMv() {
+// Used for pH and turbidity (bubbles and light flicker make single reads jump).
+float readTrimmedMv(int pin) {
   int buf[50];
   for (int i = 0; i < 50; i++) {
-    buf[i] = analogReadMilliVolts(PH_PIN);
+    buf[i] = analogReadMilliVolts(pin);
     delay(5);
   }
   for (int i = 0; i < 50; i++)
@@ -137,6 +132,8 @@ float readPhPinMv() {
   for (int i = 15; i < 35; i++) sum += buf[i];
   return sum / 20.0;
 }
+
+// ================= pH =================
 
 float voltToPH(float v) {
   if (v >= V7) {
@@ -149,12 +146,12 @@ float voltToPH(float v) {
 }
 
 // ================= Moving average helper =================
-float pushAndAverage(float *window, float newValue) {
-  for (int i = 0; i < WINDOW_SIZE - 1; i++) window[i] = window[i + 1];
-  window[WINDOW_SIZE - 1] = newValue;
+float pushAndAverage(float *window, float newValue, int size = WINDOW_SIZE) {
+  for (int i = 0; i < size - 1; i++) window[i] = window[i + 1];
+  window[size - 1] = newValue;
   float total = 0;
-  for (int i = 0; i < WINDOW_SIZE; i++) total += window[i];
-  return total / WINDOW_SIZE;
+  for (int i = 0; i < size; i++) total += window[i];
+  return total / size;
 }
 
 // ================= Turbidity =================
@@ -188,12 +185,10 @@ void setup() {
   pinMode(TDS_PIN, INPUT);
 
   // Pre-fill the moving-average windows so the first readings aren't dragged toward 0
-  float t0 = readModuleVolts(TURBIDITY_PIN);
+  float t0 = readTrimmedMv(TURBIDITY_PIN) / 1000.0 * DIVIDER_RATIO;
   float d0 = analogRead(TDS_PIN);
-  for (int i = 0; i < WINDOW_SIZE; i++) {
-    turbidity_values[i] = t0;
-    tds_values[i] = d0;
-  }
+  for (int i = 0; i < TURB_WINDOW; i++) turbidity_values[i] = t0;
+  for (int i = 0; i < WINDOW_SIZE; i++) tds_values[i] = d0;
 }
 
 // ================= Loop =================
@@ -211,7 +206,7 @@ void loop() {
   r.flags |= FLAG_TEMP_FAIL;
 
   // ---- pH ----
-  float phPinMv = readPhPinMv();
+  float phPinMv = readTrimmedMv(PH_PIN);
   r.phVolt = phPinMv / 1000.0 * DIVIDER_RATIO;   // module output voltage
   if (phPinMv >= ADC_MAX_MV) {  // เกินช่วงวัด / probe unplugged
     r.flags |= FLAG_PH_FAIL;
@@ -221,7 +216,9 @@ void loop() {
   }
 
   // ---- Turbidity ----
-  r.turbVolt = pushAndAverage(turbidity_values, readModuleVolts(TURBIDITY_PIN));
+  // trimmed mean of 50 reads, then a ~20 s moving average: near 3.7 V every 0.1 V is ~250 NTU
+  float turbNow = readTrimmedMv(TURBIDITY_PIN) / 1000.0 * DIVIDER_RATIO;
+  r.turbVolt = pushAndAverage(turbidity_values, turbNow, TURB_WINDOW);
   r.turbidityNtu = voltageToNTU(r.turbVolt);
 
   // ---- TDS ----

@@ -38,6 +38,17 @@ python train.py --data data/readings.csv --no-search --C 0.5
 
 ตัวเลือกอื่น: `--target`, `--features`, `--no-deviation`, `--test-size`, `--cv`, `--seed`, `--out` (ดู `python train.py -h`)
 
+## ลงบอร์ด (E7: on-device AI)
+
+```powershell
+python train.py --data data/export.json --time-split   # เทรน
+python export_model.py                                  # -> firmware/gateway-node/include/model.h
+```
+
+แล้ว build/flash gateway ใหม่ โมเดลรันบน ESP32 ทุก reading (`src/gateway/ai.cpp`) ตอนบูตจะ log
+`AI : on-device model: self-test 6/6 passed, x us per prediction` (เทียบคำตอบกับ scikit-learn)
+และเขียน `ai/status` ให้ dashboard เอง (ไม่ต้องรัน `live.py`)
+
 ## ทำนาย
 
 ```powershell

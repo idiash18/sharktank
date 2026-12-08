@@ -120,3 +120,7 @@ void rxTask(void *);
 // ---------- calibration.cpp: pH / TDS / turbidity calibration from the dashboard ----------
 void pollCalibration();                  // cloudTask: read settings/calibration
 void applyCalibration(NodeReading &r);   // rxTask: calibrate one reading (faulty sensors left alone)
+
+// ---------- ai.cpp: on-device AI (E7) ----------
+void aiBegin();                                           // boot self-test against scikit-learn
+void aiCheck(float ph, float temp, float turb, float tds); // rxTask: one reading, NAN = sensor missing
